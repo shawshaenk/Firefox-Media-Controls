@@ -35,6 +35,53 @@ let openTabIds = new Set<number>();
 const playbackCommandQueues = new Map<number, Promise<void>>();
 const youtubeVideoHistory = new Map<number, string[]>();
 const youtubeBackTargets = new Map<number, string>();
+// Tabs whose current page has made sound. Firefox only flags a tab audible
+// when it actually outputs audio, so this separates real media from muted
+// autoplay, silent video, and idle Web Audio contexts.
+const heardTabIds = new Set<number>();
+// When a never-audible tab first reported playback. Playback gets a short
+// grace period for Firefox to flag the tab audible before its card is hidden.
+const silentPlayingSince = new Map<number, number>();
+const SILENT_PLAYBACK_GRACE_MS = 4000;
+let silentRecheckTimer: ReturnType<typeof setTimeout> | null = null;
+
+function noteTabAudible(tabId: number, audible: boolean | undefined) {
+  if (audible) heardTabIds.add(tabId);
+}
+
+function isPinnedTab(tabId: number, url?: string): boolean {
+  if (pinnedTabIds.has(tabId)) return true;
+  const key = knownOrderKey(url);
+  return Boolean(key) && pinnedKeys.includes(key);
+}
+
+// A card is shown only for media that has produced sound in this page, with
+// two deliberate exceptions: YouTube watch pages stay controllable before the
+// first play, and pinned cards stay where the user put them.
+function hasAudioEvidence(tabId: number, tab: TabInfo | undefined, state: FrameState, now: number): boolean {
+  if (tab?.audible || heardTabIds.has(tabId) ||
+      isYouTubeWatchUrl(tab?.url) || isPinnedTab(tabId, tab?.url)) {
+    silentPlayingSince.delete(tabId);
+    return true;
+  }
+  if (state.playbackState !== "playing") {
+    silentPlayingSince.delete(tabId);
+    return false;
+  }
+  let since = silentPlayingSince.get(tabId);
+  if (since === undefined) {
+    since = now;
+    silentPlayingSince.set(tabId, now);
+  }
+  const remaining = since + SILENT_PLAYBACK_GRACE_MS - now;
+  if (remaining > 0 && silentRecheckTimer === null) {
+    silentRecheckTimer = setTimeout(() => {
+      silentRecheckTimer = null;
+      broadcastSessions();
+    }, remaining + 50);
+  }
+  return remaining > 0;
+}
 
 function youtubeWatchVideoId(urlStr?: string): string | null {
   try {
@@ -694,7 +741,8 @@ async function persistState() {
       customTabOrder,
       pinnedTabIds: Array.from(pinnedTabIds),
       pinnedTabOrder,
-      youtubeVideoHistory: Object.fromEntries(youtubeVideoHistory)
+      youtubeVideoHistory: Object.fromEntries(youtubeVideoHistory),
+      heardTabIds: Array.from(heardTabIds)
     });
   } catch (err) {
     console.warn("[MediaControls Background] Failed to persist state:", err);
@@ -711,7 +759,8 @@ async function restoreState() {
         "customTabOrder",
         "pinnedTabIds",
         "pinnedTabOrder",
-        "youtubeVideoHistory"
+        "youtubeVideoHistory",
+        "heardTabIds"
       ]),
       browser.storage.local.get(["customOrderKeys", "pinnedKeys", "customOrderUrls", "pinnedUrls", "pinnedOrderMigrated"])
     ]);
@@ -769,6 +818,11 @@ async function restoreState() {
       // Preserve pin order from builds that only saved the full card order.
       pinnedTabOrder = customTabOrder.filter((tabId) => pinnedTabIds.has(tabId));
     }
+    if (Array.isArray(data.heardTabIds)) {
+      for (const tabId of data.heardTabIds) {
+        if (typeof tabId === "number") heardTabIds.add(tabId);
+      }
+    }
     if (data.youtubeVideoHistory && typeof data.youtubeVideoHistory === "object") {
       for (const [tabId, urls] of Object.entries(data.youtubeVideoHistory as Record<string, unknown>)) {
         if (Array.isArray(urls)) {
@@ -802,6 +856,7 @@ async function restoreState() {
 
 function resolveSessions(): Session[] {
   const sessionsMap = new Map<number, Session>();
+  const now = Date.now();
 
   // 1. Resolve tabs with reported frame state
   for (const [tabId, frameMap] of registry.entries()) {
@@ -873,6 +928,10 @@ function resolveSessions(): Session[] {
           frameMap.delete(chosenFrameId);
           continue;
         }
+      }
+
+      if (!hasAudioEvidence(tabId, tab, chosenState, now)) {
+        continue;
       }
 
       const history = youtubeVideoHistory.get(tabId);
@@ -1135,6 +1194,29 @@ async function injectScriptsIntoTab(tabId: number) {
   } catch (_) {}
 }
 
+// A frame removed from the page (or a document torn down mid-update) may never
+// deliver its final empty state, leaving an old track behind in the registry.
+// Ask every registered frame for fresh state and forget the ones that are gone.
+async function pruneDeadFrames(): Promise<void> {
+  const checks: Promise<void>[] = [];
+  for (const [tabId, frameMap] of registry.entries()) {
+    for (const frameId of Array.from(frameMap.keys())) {
+      const ping = browser.tabs
+        .sendMessage(tabId, { type: "query-state" } as BgToRelayMessage, { frameId })
+        .then(() => {}, () => {
+          const current = registry.get(tabId);
+          if (current?.get(frameId) === frameMap.get(frameId)) {
+            current?.delete(frameId);
+            if (current && current.size === 0) registry.delete(tabId);
+          }
+        });
+      // A busy frame is not a dead frame; do not hold the popup on it.
+      checks.push(Promise.race([ping, new Promise<void>((resolve) => setTimeout(resolve, 400))]));
+    }
+  }
+  await Promise.all(checks);
+}
+
 // Sync tab information and query active media
 async function refreshTabsAndInject() {
   try {
@@ -1163,6 +1245,9 @@ async function refreshTabsAndInject() {
     for (const tabId of pinnedTabIds) {
       if (!currentOpenIds.has(tabId)) pinnedTabIds.delete(tabId);
     }
+    for (const tabId of heardTabIds) {
+      if (!currentOpenIds.has(tabId)) heardTabIds.delete(tabId);
+    }
     pinnedTabOrder = pinnedTabOrder.filter((id) => currentOpenIds.has(id));
 
     for (const tab of tabs) {
@@ -1179,6 +1264,7 @@ async function refreshTabsAndInject() {
       recordYouTubeNavigation(tab.id, current.url, tab.url);
       await updatePinnedUrl(tab.id, current.url, tab.url);
 
+      noteTabAudible(tab.id, tab.audible);
       tabsInfo.set(tab.id, {
         audible: Boolean(tab.audible),
         muted: Boolean(tab.mutedInfo?.muted),
@@ -1199,6 +1285,7 @@ async function refreshTabsAndInject() {
         .sendMessage(tab.id, { type: "query-state" } as BgToRelayMessage)
         .catch(() => {});
     }
+    await pruneDeadFrames();
     void persistState();
     broadcastSessions();
   } catch (err) {
@@ -1265,6 +1352,7 @@ browser.runtime.onMessage.addListener(
         };
         recordYouTubeNavigation(tabId, current.url, sender.tab.url);
         await updatePinnedUrl(tabId, current.url, sender.tab.url);
+        noteTabAudible(tabId, sender.tab.audible);
         tabsInfo.set(tabId, {
           ...current,
           audible: sender.tab.audible ?? current.audible,
@@ -1306,6 +1394,11 @@ browser.tabs.onUpdated.addListener(async (tabId, changeInfo, tab) => {
   if (changeInfo.status === "loading" && changeInfo.url) {
     registry.delete(tabId);
   }
+  // A new document has not made sound yet, whatever the previous one did.
+  if (changeInfo.status === "loading" && !(changeInfo.audible ?? tab.audible)) {
+    heardTabIds.delete(tabId);
+    silentPlayingSince.delete(tabId);
+  }
 
   // Also clear tab frames on SPA navigations (when URL changes without full page reload)
   const newUrl = changeInfo.url || tab.url;
@@ -1334,6 +1427,7 @@ browser.tabs.onUpdated.addListener(async (tabId, changeInfo, tab) => {
   };
 
   const isAudible = changeInfo.audible ?? tab.audible ?? current.audible;
+  noteTabAudible(tabId, isAudible);
   tabsInfo.set(tabId, {
     audible: isAudible,
     muted:
@@ -1373,6 +1467,8 @@ browser.tabs.onRemoved.addListener(async (tabId) => {
   youtubeVideoHistory.delete(tabId);
   youtubeBackTargets.delete(tabId);
   tabChapterVideo.delete(tabId);
+  heardTabIds.delete(tabId);
+  silentPlayingSince.delete(tabId);
   persistState();
   broadcastSessions();
 });

@@ -41,6 +41,10 @@ import type {
   // Tracked state
   const handlers: Partial<Record<Action, (details: any) => void>> = {};
   let sessionMetadata: MediaMetadataState | null = null;
+  // The MediaMetadata object the page assigned. Sites may mutate it in place
+  // on a track change, so it is re-read on every evaluation instead of
+  // trusting the snapshot taken when it was assigned.
+  let sessionMetadataSource: MediaMetadata | null = null;
   let sessionPlaybackState: "playing" | "paused" | "none" = "none";
   let sessionPositionState: PositionState | null = null;
   let hasEverPlayedMediaSession = false;
@@ -288,6 +292,7 @@ import type {
 
   function resetSessionState() {
     sessionMetadata = null;
+    sessionMetadataSource = null;
     sessionPlaybackState = "none";
     sessionPositionState = null;
     hasEverPlayedMediaSession = false;
@@ -516,6 +521,22 @@ import type {
     return isFinite(el.duration) && el.duration > 0;
   }
 
+  // Firefox reports whether a video has an audio track once its metadata has
+  // loaded. Unmuted decorative videos without one must not count as audio.
+  function isKnownSilent(el: HTMLMediaElement): boolean {
+    try {
+      if (!(el instanceof HTMLVideoElement) || el.readyState < 1) return false;
+      const hasAudio = (el as any).mozHasAudio;
+      return typeof hasAudio === "boolean" && !hasAudio;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  function canProduceSound(el: HTMLMediaElement): boolean {
+    return !el.muted && el.volume > 0 && !isKnownSilent(el);
+  }
+
   function availableTrackActions(): Action[] {
     const actions: Action[] = [];
     if (isTrackActionAvailable("previoustrack")) {
@@ -531,6 +552,11 @@ import type {
     const elements = pruneAndGetElements().filter((el) => !isInlinePreviewElement(el));
     const audioContexts = pruneAndGetAudioContexts();
 
+    if (sessionMetadataSource) {
+      const fresh = extractMetadata(sessionMetadataSource);
+      if (fresh) sessionMetadata = fresh;
+    }
+
     const isYouTube =
       typeof window !== "undefined" &&
       window.location &&
@@ -540,9 +566,15 @@ import type {
     const playingElements = elements.filter(
       (el) => !el.paused && !el.ended
     );
-    const audiblePlaying = playingElements.filter(
-      (el) => !el.muted && el.volume > 0
-    );
+    const audiblePlaying = playingElements.filter(canProduceSound);
+    const isPlayerPage = isWatchOrPlayerPage();
+    // Off dedicated player pages, muted autoplay and silent background video
+    // never earn a card. Media counts only once it has played with sound.
+    const relevantPlaying = isPlayerPage
+      ? playingElements
+      : playingElements.filter((el) => audiblePlaying.includes(el) || elementsPlayedWithAudio.has(el));
+    const lastPausedLive = lastPausedElement?.deref() || null;
+    const lastPausedValid = lastPausedLive && elements.includes(lastPausedLive) ? lastPausedLive : null;
 
     const ytVideoId = isYouTube ? getYouTubeVideoId() : null;
     // RULE 1 (YouTube Non-Watch Pages):
@@ -585,7 +617,7 @@ import type {
       // has active media elements, to avoid inheriting another same-origin tab's
       // MediaSession from Gecko's shared MediaSession service.
       if (!currentNavMeta && typeof navigator !== "undefined" && navigator.mediaSession?.metadata) {
-        if (playingElements.length > 0 || audiblePlaying.length > 0 || hasEverPlayedMediaSession) {
+        if (relevantPlaying.length > 0 || hasEverPlayedMediaSession) {
           const extracted = extractMetadata(navigator.mediaSession.metadata);
           if (hasValidMetadata(extracted)) {
             currentNavMeta = extracted;
@@ -593,14 +625,15 @@ import type {
         }
       }
       if (currentPlaybackState === "none" && typeof navigator !== "undefined" && navigator.mediaSession?.playbackState) {
-        if (playingElements.length > 0 || audiblePlaying.length > 0) {
+        if (relevantPlaying.length > 0) {
           currentPlaybackState = navigator.mediaSession.playbackState;
         }
       }
     }
 
-    const isPlayerPage = isWatchOrPlayerPage();
-    if (!hasConfirmedPlayback && (isPlayerPage || elements.length > 0) &&
+    // Firefox reports "allowed-muted" for every page before user activation.
+    // Only a dedicated player page should turn that into a blocked card.
+    if (!hasConfirmedPlayback && isPlayerPage &&
         isAutoplayDenied(activePrimaryElement || elements[0] || null) === true) {
       autoplayBlocked = true;
     }
@@ -658,11 +691,16 @@ import type {
       hasEverPlayedMediaSession = true;
     }
 
+    // A finished clip elsewhere on the page must not mark the session as
+    // stopped while other media is still playing.
+    const endedHint = playingElements.length === 0 &&
+      (elements.some((el) => el.ended) || (isYouTube && isYtEnded()));
     const mediaSessionPlaying =
       !autoplayBlocked &&
+      !endedHint &&
       (audiblePlaying.length > 0 ||
-       (playingElements.length > 0 && hasEverPlayedMediaSession) ||
-       (sessionPlaybackState !== "paused" && currentPlaybackState === "playing" && (playingElements.length > 0 || isPlayerPage)));
+       (relevantPlaying.length > 0 && hasEverPlayedMediaSession) ||
+       (sessionPlaybackState !== "paused" && currentPlaybackState === "playing" && (relevantPlaying.length > 0 || isPlayerPage)));
     const mediaSessionPaused =
       canShowPaused &&
       !mediaSessionPlaying &&
@@ -678,10 +716,15 @@ import type {
         lastPlayedAtEpoch = Date.now();
       }
 
-      // Find representative element if any
+      // Find representative element if any. Prefer the element the user last
+      // paused, then one that is still mid-track, so an older ended element
+      // (for example a player that swaps elements between tracks) is not
+      // mistaken for the current track.
       const primaryEl =
         audiblePlaying[0] ||
-        playingElements[0] ||
+        relevantPlaying[0] ||
+        lastPausedValid ||
+        elements.find((el) => elementsPlayedWithAudio.has(el) && !el.ended) ||
         elements.find((el) => elementsPlayedWithAudio.has(el)) ||
         (canShowPaused ? elements[0] : null) ||
         null;
@@ -783,6 +826,27 @@ import type {
         actionsSet.add("seekforward");
       }
 
+      // A position reported by the site for the current track overrides an
+      // ended element: the page may already have loaded the next track.
+      let sitePositionAtEnd = true;
+      if (sessionPositionState && sessionPositionState.duration > 0 && isFinite(sessionPositionState.duration)) {
+        const elapsed = sessionPlaybackState === "playing"
+          ? Math.max(0, (Date.now() - sessionPositionState.updatedAt) / 1000) * (sessionPositionState.playbackRate || 0)
+          : 0;
+        sitePositionAtEnd = sessionPositionState.position + elapsed >= sessionPositionState.duration - 1;
+      }
+      const ended = !mediaSessionPlaying && !isLive && sitePositionAtEnd &&
+        isPrimaryEnded(primaryEl, isYouTube);
+      if (ended && position && position.duration > 0) {
+        // Snap the slider to the end so the popup can rely on position too.
+        position = {
+          ...position,
+          position: position.duration,
+          playbackRate: 0,
+          updatedAt: Date.now()
+        };
+      }
+
       postState({
         source: "mediasession",
         metadata: currentNavMeta,
@@ -794,6 +858,7 @@ import type {
         volume: getPrimaryVolumeState(),
         lastPlayedAt: lastPlayedAtEpoch,
         playBlocked: autoplayBlocked,
+        ended
       });
       return;
     }
@@ -809,7 +874,7 @@ import type {
 
     const candidatePlaying =
       (!autoplayBlocked || realPlaybackActive)
-        ? (audiblePlayingSorted[0] || (hasEverPlayedMediaSession ? playingElements[0] : null) || null)
+        ? (audiblePlayingSorted[0] || (hasEverPlayedMediaSession ? relevantPlaying[0] : null) || null)
         : null;
 
     if (candidatePlaying) {
@@ -856,14 +921,97 @@ import type {
       return;
     }
 
+    // Rule 2b: Ended element — keep a paused card with the replay flag so the
+    // popup can swap its play button for YouTube-style replay. This covers
+    // pages without MediaSession metadata where Rule 1 does not emit.
+    // Only media that actually played with sound qualifies, and only when it
+    // is the media the user interacted with last: an element paused later
+    // (Rule 3) is the more relevant card. Muted clips that end never count.
+    const endedEl = lastPausedValid
+      ? (lastPausedValid.ended && elementsPlayedWithAudio.has(lastPausedValid) ? lastPausedValid : null)
+      : elements.find((el) => el.ended && elementsPlayedWithAudio.has(el)) || null;
+    const ytEndedWithoutElement = isYouTube && isYtEnded() && !endedEl && elements.length === 0;
+    if (endedEl || ytEndedWithoutElement) {
+      const target = endedEl;
+      activePrimaryElement = target;
+      activeAudioContext = null;
+      let endedPosition: PositionState | null = null;
+      if (target) {
+        let dur = isFinite(target.duration) ? target.duration : 0;
+        let pos = target.currentTime || 0;
+        if ((!dur || isNaN(dur)) && isYouTube) {
+          try {
+            const yt = getYtPlayer();
+            if (typeof yt?.getDuration === "function") {
+              const ytDur = yt.getDuration();
+              if (typeof ytDur === "number" && isFinite(ytDur) && ytDur > 0) dur = ytDur;
+            }
+            if (typeof yt?.getCurrentTime === "function") {
+              const ytPos = yt.getCurrentTime();
+              if (typeof ytPos === "number" && isFinite(ytPos)) pos = ytPos;
+            }
+          } catch (_) {}
+        }
+        if (dur > 0) pos = dur;
+        endedPosition = {
+          duration: dur,
+          position: pos,
+          playbackRate: 0,
+          updatedAt: Date.now()
+        };
+      } else if (isYouTube) {
+        try {
+          const ytDur = getYtPlayer()?.getDuration?.();
+          if (typeof ytDur === "number" && isFinite(ytDur) && ytDur > 0) {
+            endedPosition = {
+              duration: ytDur,
+              position: ytDur,
+              playbackRate: 0,
+              updatedAt: Date.now()
+            };
+          }
+        } catch (_) {}
+      }
+      const endedSeekable = Boolean(
+        (endedPosition && endedPosition.duration > 0) ||
+        (target && isElementSeekable(target))
+      );
+      const endedActions: Action[] = ["play", "pause", ...availableTrackActions()];
+      if (endedSeekable) {
+        endedActions.push("seekto", "seekbackward", "seekforward");
+      }
+      postState({
+        source: "element",
+        metadata: currentNavMeta && hasValidMetadata(currentNavMeta)
+          ? currentNavMeta
+          : {
+              title: document.title || "Media",
+              artist: "",
+              album: "",
+              artwork: []
+            },
+        playbackState: "paused",
+        position: endedPosition,
+        actions: endedActions,
+        isLive: false,
+        seekable: endedSeekable,
+        volume: getPrimaryVolumeState(),
+        lastPlayedAt: lastPlayedAtEpoch,
+        playBlocked: autoplayBlocked,
+        ended: true
+      });
+      return;
+    }
+
     // Rule 3: Most recently paused element (keep until emptied/removed/ended)
+    const blockedOnPlayerPage = autoplayBlocked && isPlayerPage;
     const candidatePaused =
-      lastPausedElement?.deref() ||
+      lastPausedValid ||
       (activePrimaryElement?.paused && !activePrimaryElement.ended ? activePrimaryElement : null) ||
-      (autoplayBlocked ? elements[0] : null);
+      (blockedOnPlayerPage ? elements[0] : null);
     const pausedEl =
       candidatePaused &&
-      (elementsPlayedWithAudio.has(candidatePaused) || (candidatePaused.currentTime > 0.5 && !candidatePaused.muted) || autoplayBlocked)
+      (elementsPlayedWithAudio.has(candidatePaused) || blockedOnPlayerPage)
         ? candidatePaused
         : null;
 
@@ -958,15 +1106,31 @@ import type {
         activePrimaryElement = null;
       }
       const previous = currentFrameState;
+      const preservedEnded = Boolean(
+        previous.ended ||
+        isPrimaryEnded(activePrimaryElement, isYouTube) ||
+        (previous.position &&
+          previous.position.duration > 0 &&
+          previous.position.position >= previous.position.duration - 0.5 &&
+          previous.playbackState === "paused")
+      );
+      let preservedPosition = previous.position ? {
+          ...previous.position,
+          playbackRate: 0,
+          updatedAt: Date.now()
+        } : null;
+      if (preservedEnded && preservedPosition && preservedPosition.duration > 0) {
+        preservedPosition = {
+          ...preservedPosition,
+          position: preservedPosition.duration
+        };
+      }
       postState({
         ...previous,
         playbackState: "paused",
         playBlocked: autoplayBlocked,
-        position: previous.position ? {
-          ...previous.position,
-          playbackRate: 0,
-          updatedAt: Date.now()
-        } : null,
+        ended: preservedEnded,
+        position: preservedPosition,
         volume: getPrimaryVolumeState() ?? previous.volume ?? null,
         actions: Array.from(new Set<Action>([
           ...(Object.keys(handlers) as Action[]).filter(
@@ -1370,6 +1534,26 @@ import type {
     return false;
   }
 
+  function isYtEnded(): boolean {
+    try {
+      const yt = getYtPlayer();
+      if (yt && typeof yt.getPlayerState === "function") {
+        try {
+          return yt.getPlayerState() === 0;
+        } catch (_) {}
+      }
+    } catch (_) {}
+    return false;
+  }
+
+  function isPrimaryEnded(primaryEl: HTMLMediaElement | null, isYouTubePage: boolean): boolean {
+    try {
+      if (primaryEl && (primaryEl as HTMLMediaElement).ended) return true;
+    } catch (_) {}
+    if (isYouTubePage && isYtEnded()) return true;
+    return false;
+  }
+
   function clampVolume01(value: unknown): number | null {
     if (typeof value !== "number" || !isFinite(value)) return null;
     if (value <= 0) return 0;
@@ -1401,6 +1585,205 @@ import type {
     }
   }
 
+  // ---- Site volume controls -------------------------------------------
+  // Volume is set through the site's own control whenever one exists, so the
+  // site's slider, saved preference and any volume curve stay authoritative.
+  // Writing the media element directly is the fallback: many players (and
+  // native controls) follow it through "volumechange", but sites such as
+  // Spotify keep their own state and would overwrite it.
+  const VOLUME_WORDS = /volume|lautst|volumen|громк|音量|볼륨/i;
+  const VOLUME_CONTROL_SELECTOR = 'input[type="range"], [role="slider"]';
+  let cachedVolumeControl: WeakRef<HTMLElement> | null = null;
+  let volumeControlScannedAt = -Infinity;
+  let volumeCommandGeneration = 0;
+
+  function ownVolumeLabel(el: Element): string {
+    const parts: string[] = [];
+    for (const name of ["aria-label", "title", "name", "data-testid", "data-a-target"]) {
+      const value = el.getAttribute(name);
+      if (value) parts.push(value);
+    }
+    if (el.id) parts.push(el.id);
+    const labelledBy = el.getAttribute("aria-labelledby");
+    if (labelledBy) {
+      for (const id of labelledBy.split(/\s+/)) {
+        const text = document.getElementById(id)?.textContent;
+        if (text) parts.push(text);
+      }
+    }
+    if (el instanceof HTMLInputElement) {
+      for (const label of Array.from(el.labels || [])) {
+        if (label.textContent) parts.push(label.textContent);
+      }
+    }
+    return parts.join(" ");
+  }
+
+  function describesVolume(el: Element): boolean {
+    const label = ownVolumeLabel(el);
+    if (label.trim()) return VOLUME_WORDS.test(label);
+    // Unlabelled sliders (for example a hidden range input inside a volume
+    // bar) are identified by a nearby container, never by the whole page.
+    let node = el.parentElement;
+    for (let depth = 0; node && depth < 4; depth++, node = node.parentElement) {
+      if (node === document.body || node === document.documentElement) break;
+      const hint = [
+        node.getAttribute("aria-label"), node.getAttribute("data-testid"),
+        node.id, typeof node.className === "string" ? node.className : ""
+      ].join(" ");
+      if (VOLUME_WORDS.test(hint)) return true;
+    }
+    return false;
+  }
+
+  function isRenderedControl(el: Element): boolean {
+    try {
+      return el.getClientRects().length > 0;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  // True when the control sits in the same player as the media element.
+  function isControlNearMedia(control: Element, media: HTMLMediaElement): boolean {
+    let node = control.parentElement;
+    for (let depth = 0; node && depth < 8; depth++, node = node.parentElement) {
+      if (node === document.body || node === document.documentElement) return false;
+      if (node.contains(media)) return true;
+    }
+    return false;
+  }
+
+  function collectVolumeControls(root: Document | ShadowRoot, out: HTMLElement[]) {
+    try {
+      out.push(...Array.from(root.querySelectorAll<HTMLElement>(VOLUME_CONTROL_SELECTOR)));
+      const all = root.querySelectorAll("*");
+      for (let i = 0; i < all.length; i++) {
+        const shadow = all[i].shadowRoot;
+        if (shadow) collectVolumeControls(shadow, out);
+      }
+    } catch (_) {}
+  }
+
+  function findSiteVolumeControl(forceScan = false): HTMLElement | null {
+    const cached = cachedVolumeControl?.deref();
+    if (cached && cached.isConnected) return cached;
+    cachedVolumeControl = null;
+    const now = Date.now();
+    if (!forceScan && now - volumeControlScannedAt < 2000) return null;
+    volumeControlScannedAt = now;
+
+    const found: HTMLElement[] = [];
+    collectVolumeControls(document, found);
+    const candidates = found.filter(describesVolume);
+    if (candidates.length === 0) return null;
+
+    const media = getPrimaryElementForVolume();
+    const near = media ? candidates.filter((c) => isControlNearMedia(c, media)) : [];
+    let pool = near;
+    if (pool.length === 0) {
+      // A page-wide control (Spotify's player bar) applies on dedicated player
+      // sites, or when the page has no other player it could belong to.
+      const mediaCount = pruneAndGetElements().length;
+      if (media && media.isConnected && mediaCount > 1 && !isWatchOrPlayerPage()) return null;
+      pool = candidates;
+    }
+    const choice = pool.find(isRenderedControl) || pool[0];
+    cachedVolumeControl = new WeakRef(choice);
+    return choice;
+  }
+
+  function numberAttr(el: Element, name: string): number | null {
+    const raw = el.getAttribute(name);
+    if (raw === null || raw.trim() === "") return null;
+    const value = Number(raw);
+    return isFinite(value) ? value : null;
+  }
+
+  function controlRange(el: HTMLElement): { min: number; max: number; value: number | null } {
+    if (el instanceof HTMLInputElement) {
+      const min = el.min !== "" && isFinite(Number(el.min)) ? Number(el.min) : 0;
+      const max = el.max !== "" && isFinite(Number(el.max)) ? Number(el.max) : 100;
+      const value = el.value !== "" && isFinite(Number(el.value)) ? Number(el.value) : null;
+      return { min, max, value };
+    }
+    return {
+      min: numberAttr(el, "aria-valuemin") ?? 0,
+      max: numberAttr(el, "aria-valuemax") ?? 100,
+      value: numberAttr(el, "aria-valuenow")
+    };
+  }
+
+  function readControlLevel(el: HTMLElement): number | null {
+    const { min, max, value } = controlRange(el);
+    if (value === null || !(max > min)) return null;
+    return clampVolume01((value - min) / (max - min));
+  }
+
+  // How far the control may land from the request and still count as obeyed
+  // (a range input rounds to its step, e.g. Spotify moves in tenths).
+  function controlTolerance(el: HTMLElement): number {
+    const { min, max } = controlRange(el);
+    if (el instanceof HTMLInputElement && el.step && el.step !== "any" && max > min) {
+      const step = Number(el.step);
+      if (isFinite(step) && step > 0) return step / (max - min) / 2 + 0.01;
+    }
+    return 0.06;
+  }
+
+  function writeControlLevel(el: HTMLElement, level: number): boolean {
+    const { min, max } = controlRange(el);
+    if (!(max > min)) return false;
+    const target = min + level * (max - min);
+    try {
+      if (el instanceof HTMLInputElement) {
+        // Use the native setter so frameworks that track the input's value
+        // (React, Vue) see a real change and run their own handlers.
+        const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")?.set;
+        if (setter) setter.call(el, String(target));
+        else el.value = String(target);
+        el.dispatchEvent(new Event("input", { bubbles: true }));
+        el.dispatchEvent(new Event("change", { bubbles: true }));
+        return true;
+      }
+      // Custom slider: press, move and release at the requested point.
+      const rect = el.getBoundingClientRect();
+      if (!(rect.width > 0) || !(rect.height > 0)) return false;
+      const vertical = el.getAttribute("aria-orientation") === "vertical";
+      const clientX = vertical ? rect.left + rect.width / 2 : rect.left + level * rect.width;
+      const clientY = vertical ? rect.bottom - level * rect.height : rect.top + rect.height / 2;
+      const base = { bubbles: true, cancelable: true, composed: true, clientX, clientY, button: 0, view: window };
+      const pointer = { pointerId: 1, isPrimary: true, pointerType: "mouse" };
+      const Pointer = typeof PointerEvent === "function" ? PointerEvent : MouseEvent;
+      const fire = (event: Event) => {
+        try { el.dispatchEvent(event); } catch (_) {}
+      };
+      fire(new Pointer("pointerdown", { ...base, ...pointer, buttons: 1 }));
+      fire(new MouseEvent("mousedown", { ...base, buttons: 1 }));
+      fire(new Pointer("pointermove", { ...base, ...pointer, buttons: 1 }));
+      fire(new MouseEvent("mousemove", { ...base, buttons: 1 }));
+      fire(new Pointer("pointerup", { ...base, ...pointer, buttons: 0 }));
+      fire(new MouseEvent("mouseup", { ...base, buttons: 0 }));
+      fire(new MouseEvent("click", { ...base, buttons: 0 }));
+      return true;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  function setElementVolume(level: number): boolean {
+    try {
+      const el = getPrimaryElementForVolume();
+      if (!el) return false;
+      el.volume = level;
+      // Raising the volume of muted media is a request to hear it.
+      if (level > 0 && el.muted) el.muted = false;
+      return true;
+    } catch (_) {
+      return false;
+    }
+  }
+
   function getPrimaryVolumeState(): VolumeState | null {
     try {
       const el = getPrimaryElementForVolume();
@@ -1422,18 +1805,22 @@ import type {
                 } catch (_) {
                   mediaMuted = el ? Boolean(el.muted) : false;
                 }
-                // Keep the site volume UI in sync by trusting the player API
-                // when it reports a usable value.
                 return { level, mediaMuted };
               }
             }
           }
         } catch (_) {}
       }
+      const control = findSiteVolumeControl();
+      if (control) {
+        const level = readControlLevel(control);
+        if (level !== null) {
+          return { level, mediaMuted: Boolean(el?.muted) };
+        }
+      }
       if (el) {
         try {
-          const rawLevel = (el as HTMLMediaElement).volume;
-          const level = clampVolume01(rawLevel);
+          const level = clampVolume01((el as HTMLMediaElement).volume);
           if (level === null) return null;
           return { level, mediaMuted: Boolean((el as HTMLMediaElement).muted) };
         } catch (_) {
@@ -1447,29 +1834,53 @@ import type {
   function setPrimaryVolumeLevel(level01: number): boolean {
     const level = clampVolume01(level01);
     if (level === null) return false;
-    let handled = false;
-    // Never touch unrelated media elements: only the primary element for
-    // this card, plus the YouTube player API which drives that same player.
+    const generation = ++volumeCommandGeneration;
+
+    // YouTube's player API is its own volume control: it moves YouTube's
+    // slider, saves the preference and keeps loudness normalization, which
+    // writing the element directly would undo.
     if (isYouTubeHost()) {
       try {
         const yt = getYtPlayer();
         if (yt && typeof yt.setVolume === "function") {
           yt.setVolume(Math.round(level * 100));
-          handled = true;
+          if (level > 0 && typeof yt.isMuted === "function" && yt.isMuted() &&
+              typeof yt.unMute === "function") {
+            yt.unMute();
+          }
+          return true;
         }
       } catch (_) {}
     }
-    try {
-      const el = getPrimaryElementForVolume();
-      if (el) {
-        el.volume = level;
-        handled = true;
-      }
-    } catch (_) {}
-    return handled;
+
+    const control = findSiteVolumeControl(true);
+    if (control && writeControlLevel(control, level)) {
+      // Confirm the site accepted the change. A controlled input the site does
+      // not listen to snaps back, and a custom slider may ignore synthetic
+      // pointer input; fall back to the element so the volume still changes.
+      window.setTimeout(() => {
+        if (generation !== volumeCommandGeneration) return;
+        const applied = readControlLevel(control);
+        if (applied === null || Math.abs(applied - level) > controlTolerance(control)) {
+          cachedVolumeControl = null;
+          setElementVolume(level);
+        }
+        scheduleEvaluation();
+      }, 150);
+      return true;
+    }
+    return setElementVolume(level);
   }
 
   function tryPlayElement(el: HTMLMediaElement): boolean {
+    try {
+      // Restart ended media from the beginning, like YouTube's replay button.
+      if ((el as HTMLMediaElement).ended) {
+        try {
+          el.currentTime = 0;
+        } catch (_) {}
+      }
+    } catch (_) {}
     let p: Promise<void> | undefined;
     try {
       p = el.play();
@@ -1552,9 +1963,22 @@ import type {
     const el = activePrimaryElement ||
       pruneAndGetElements().find((candidate) => !isInlinePreviewElement(candidate)) ||
       document.querySelector<HTMLMediaElement>("video, audio");
+    const wasEnded = Boolean((el && !isInlinePreviewElement(el) && (el as HTMLMediaElement).ended) || isYtEnded());
     if (el && !isInlinePreviewElement(el)) {
       registerElement(el);
       if (!forcePlay && !el.paused && !el.ended) return true;
+      if (wasEnded) {
+        // Replay an ended video from the start, matching the player replay.
+        try {
+          const yt = getYtPlayer();
+          if (yt && typeof yt.seekTo === "function") {
+            yt.seekTo(0, true);
+          }
+        } catch (_) {}
+        try {
+          el.currentTime = 0;
+        } catch (_) {}
+      }
       if (preferElement && tryPlayElement(el)) return true;
     }
     const yt = getYtPlayer();
@@ -1603,6 +2027,75 @@ import type {
   function tryColdYouTubePlayOnce(): boolean {
     if (autoplayBlocked) return false;
     return playYouTubeOnce();
+  }
+
+  function seekToTime(seekTime: number, isYouTube: boolean): boolean {
+    let handled = false;
+    if (isYouTube) {
+      try {
+        const yt = getYtPlayer();
+        if (yt && typeof yt.seekTo === "function") {
+          yt.seekTo(seekTime, true);
+          handled = true;
+        }
+      } catch (_) {}
+    }
+
+    const handler = handlers["seekto"];
+    if (handler) {
+      try {
+        handler({ action: "seekto", seekTime, fastSeek: false });
+        handled = true;
+      } catch (_) {}
+    }
+
+    const elements = pruneAndGetElements().filter((el) => !isInlinePreviewElement(el));
+    const el = activePrimaryElement || elements[0];
+    if (el) {
+      try {
+        const maxDur = isFinite(el.duration) ? el.duration : seekTime;
+        el.currentTime = Math.max(0, Math.min(seekTime, maxDur));
+        handled = true;
+      } catch (_) {}
+    }
+    return handled;
+  }
+
+  // The current playback position on the track's own timeline: YouTube's
+  // player, then the primary element when it carries the same track the site
+  // reports, then the site's Media Session position.
+  function currentTimeline(isYouTube: boolean): { position: number; duration: number } | null {
+    if (isYouTube) {
+      try {
+        const yt = getYtPlayer();
+        const position = yt?.getCurrentTime?.();
+        const duration = yt?.getDuration?.();
+        if (typeof position === "number" && isFinite(position)) {
+          return {
+            position,
+            duration: typeof duration === "number" && isFinite(duration) ? duration : 0
+          };
+        }
+      } catch (_) {}
+    }
+    const sitePosition = sessionPositionState && isFinite(sessionPositionState.duration) &&
+      sessionPositionState.duration > 0 ? sessionPositionState : null;
+    const elements = pruneAndGetElements().filter((candidate) => !isInlinePreviewElement(candidate));
+    const el = activePrimaryElement || elements[0];
+    if (el && isFinite(el.currentTime) &&
+        (!sitePosition || (isFinite(el.duration) && Math.abs(el.duration - sitePosition.duration) <= 2))) {
+      return { position: el.currentTime, duration: isFinite(el.duration) ? el.duration : 0 };
+    }
+    if (sitePosition) {
+      const elapsed = currentFrameState?.playbackState === "playing"
+        ? Math.max(0, (Date.now() - sitePosition.updatedAt) / 1000) * (sitePosition.playbackRate || 0)
+        : 0;
+      return {
+        position: Math.min(sitePosition.duration, sitePosition.position + elapsed),
+        duration: sitePosition.duration
+      };
+    }
+    return null;
   }
 
   function executeCommand(cmd: Command): boolean {
@@ -1846,64 +2339,30 @@ import type {
     }
 
     if (cmd.action === "seekto") {
-      let handled = false;
-      const seekTime = cmd.seekTime ?? 0;
-
-      if (isYouTube) {
-        try {
-          const yt = document.getElementById("movie_player") as any;
-          if (yt && typeof yt.seekTo === "function") {
-            yt.seekTo(seekTime, true);
-            handled = true;
-          }
-        } catch (_) {}
-      }
-
-      const handler = handlers["seekto"];
-      if (handler) {
-        try {
-          handler({ action: "seekto", seekTime, fastSeek: false });
-          handled = true;
-        } catch (_) {}
-      }
-
-      const elements = pruneAndGetElements().filter((el) => !isInlinePreviewElement(el));
-      const el = activePrimaryElement || elements[0];
-      if (el) {
-        try {
-          const maxDur = isFinite(el.duration) ? el.duration : seekTime;
-          el.currentTime = Math.max(0, Math.min(seekTime, maxDur));
-          handled = true;
-        } catch (_) {}
-      }
-
+      const handled = seekToTime(cmd.seekTime ?? 0, isYouTube);
       scheduleEvaluation();
       return handled;
     }
 
     if (cmd.action === "seekbackward" || cmd.action === "seekforward") {
       const offset = cmd.offset ?? 10;
+      const delta = cmd.action === "seekforward" ? offset : -offset;
       let handled = false;
-
-      const handler = handlers[cmd.action];
-      if (handler) {
-        try {
-          handler({ action: cmd.action, seekOffset: offset });
-          handled = true;
-        } catch (_) {}
+      // Resolve the jump to one absolute target. Running the site's relative
+      // handler and then also moving the element would skip twice.
+      const timeline = currentTimeline(isYouTube);
+      if (timeline) {
+        const target = Math.max(0, timeline.position + delta);
+        handled = seekToTime(timeline.duration > 0 ? Math.min(target, timeline.duration) : target, isYouTube);
+      } else {
+        const handler = handlers[cmd.action];
+        if (handler) {
+          try {
+            handler({ action: cmd.action, seekOffset: offset });
+            handled = true;
+          } catch (_) {}
+        }
       }
-
-      const elements = pruneAndGetElements().filter((el) => !isInlinePreviewElement(el));
-      const el = activePrimaryElement || elements[0];
-      if (el) {
-        try {
-          const delta = cmd.action === "seekforward" ? offset : -offset;
-          const maxDur = isFinite(el.duration) ? el.duration : (el.currentTime || 0) + delta;
-          el.currentTime = Math.max(0, Math.min(maxDur, (el.currentTime || 0) + delta));
-          handled = true;
-        } catch (_) {}
-      }
-
       scheduleEvaluation();
       return handled;
     }
@@ -1973,6 +2432,7 @@ import type {
           set(val: MediaMetadata | null) {
             try {
               sessionMetadata = extractMetadata(val);
+              sessionMetadataSource = val || null;
               scheduleEvaluation();
             } catch (_) {}
             return origMetaSet.call(this, val);
@@ -2021,10 +2481,14 @@ import type {
             Object.defineProperty(MediaMetadata.prototype, prop, {
               ...desc,
               set(v: any) {
+                const result = origSet.call(this, v);
                 try {
+                  if (navigator.mediaSession?.metadata === this) {
+                    sessionMetadataSource = this;
+                  }
                   scheduleEvaluation();
                 } catch (_) {}
-                return origSet.call(this, v);
+                return result;
               }
             });
           }
@@ -2054,7 +2518,10 @@ import type {
       if (isInlinePreviewElement(target)) return;
       registerElement(target);
 
-      const hasAudio = !target.muted && target.volume > 0;
+      const hasAudio = canProduceSound(target);
+      // Muted autoplay and silent decorative video must not turn a page into
+      // a media session. Dedicated player pages keep their muted playback.
+      const countsAsMedia = hasAudio || elementsPlayedWithAudio.has(target) || isWatchOrPlayerPage();
       if (e.type === "playing") {
         pendingColdPlayUntil = 0;
         if (hasAudio || hadTrustedGesture) {
@@ -2064,10 +2531,12 @@ import type {
         if (hasAudio) {
           elementsPlayedWithAudio.add(target);
         }
-        hasEverPlayedMediaSession = true;
-        sessionPlaybackState = "playing";
+        if (countsAsMedia) {
+          hasEverPlayedMediaSession = true;
+          sessionPlaybackState = "playing";
+        }
       } else if (e.type === "play") {
-        if (!autoplayBlocked) {
+        if (!autoplayBlocked && countsAsMedia) {
           if (hasAudio) {
             elementsPlayedWithAudio.add(target);
           }
@@ -2081,6 +2550,11 @@ import type {
           elementsPlayedWithAudio.add(target);
           lastPausedElement = new WeakRef(target);
           lastPausedTime = Date.now();
+        }
+      } else if (e.type === "ended") {
+        // Another clip ending must not stop the session of the main player.
+        if (!activePrimaryElement || activePrimaryElement === target) {
+          sessionPlaybackState = "paused";
         }
       } else if (e.type === "emptied") {
         if (lastPausedElement?.deref() === target) {
@@ -2117,16 +2591,18 @@ import type {
     if (target && target instanceof HTMLMediaElement) {
       if (isInlinePreviewElement(target)) return;
       registerElement(target);
-      if (target.currentTime > 0.1 && !target.paused &&
-          (hadTrustedGesture || (!target.muted && target.volume > 0))) {
+      const hasAudio = canProduceSound(target);
+      if (target.currentTime > 0.1 && !target.paused && (hadTrustedGesture || hasAudio)) {
         if (autoplayBlocked) {
           autoplayBlocked = false;
         }
         hasConfirmedPlayback = true;
-        hasEverPlayedMediaSession = true;
-        sessionPlaybackState = "playing";
+        if (hasAudio || elementsPlayedWithAudio.has(target) || isWatchOrPlayerPage()) {
+          hasEverPlayedMediaSession = true;
+          sessionPlaybackState = "playing";
+        }
       }
-      if (!target.muted && target.volume > 0 && !target.paused) {
+      if (hasAudio && !target.paused) {
         elementsPlayedWithAudio.add(target);
       }
       if (!currentFrameState || currentFrameState.playbackState !== "playing") {
@@ -2136,6 +2612,14 @@ import type {
   };
   document.addEventListener("timeupdate", handleTimeUpdate, { capture: true, passive: true });
   window.addEventListener("timeupdate", handleTimeUpdate, { capture: true, passive: true });
+
+  // Dragging the site's own volume slider must update the card even when the
+  // site applies volume through Web Audio and no "volumechange" fires.
+  const handleVolumeInput = (e: Event) => {
+    if (e.target && e.target === cachedVolumeControl?.deref()) scheduleEvaluation();
+  };
+  document.addEventListener("input", handleVolumeInput, true);
+  document.addEventListener("change", handleVolumeInput, true);
 
   // Hook attachShadow to capture events inside shadow DOM
   try {
@@ -2160,6 +2644,10 @@ import type {
         let trackControlsChanged = false;
         for (const m of mutations) {
           if (m.type === "attributes") {
+            if (m.attributeName === "aria-valuenow") {
+              if (m.target === cachedVolumeControl?.deref()) trackControlsChanged = true;
+              continue;
+            }
             if (m.target instanceof Element && m.target.matches(TRACK_CONTROL_SELECTOR)) {
               trackControlsChanged = true;
             }
@@ -2200,7 +2688,7 @@ import type {
         childList: true,
         subtree: true,
         attributes: true,
-        attributeFilter: ["disabled", "aria-disabled", "data-disabled", "hidden", "class", "style"]
+        attributeFilter: ["disabled", "aria-disabled", "data-disabled", "hidden", "class", "style", "aria-valuenow"]
       });
     } catch (_) {}
   }

@@ -88,6 +88,7 @@
     const lastPlayedAt = typeof state.lastPlayedAt === "number" && isFinite(state.lastPlayedAt) ? Math.min(Date.now(), Math.max(0, state.lastPlayedAt)) : Date.now();
     const playBlocked = state.playBlocked === true;
     const buffering = state.buffering === true;
+    const ended = state.ended === true;
     return {
       source,
       metadata: sanitizeMetadata(state.metadata),
@@ -99,7 +100,8 @@
       volume: sanitizeVolume(state.volume),
       lastPlayedAt,
       playBlocked,
-      buffering
+      buffering,
+      ended
     };
   }
   function sanitizeCommand(cmd) {
@@ -161,6 +163,41 @@
   var playbackCommandQueues = /* @__PURE__ */ new Map();
   var youtubeVideoHistory = /* @__PURE__ */ new Map();
   var youtubeBackTargets = /* @__PURE__ */ new Map();
+  var heardTabIds = /* @__PURE__ */ new Set();
+  var silentPlayingSince = /* @__PURE__ */ new Map();
+  var SILENT_PLAYBACK_GRACE_MS = 4e3;
+  var silentRecheckTimer = null;
+  function noteTabAudible(tabId, audible) {
+    if (audible) heardTabIds.add(tabId);
+  }
+  function isPinnedTab(tabId, url) {
+    if (pinnedTabIds.has(tabId)) return true;
+    const key = knownOrderKey(url);
+    return Boolean(key) && pinnedKeys.includes(key);
+  }
+  function hasAudioEvidence(tabId, tab, state, now) {
+    if (tab?.audible || heardTabIds.has(tabId) || isYouTubeWatchUrl(tab?.url) || isPinnedTab(tabId, tab?.url)) {
+      silentPlayingSince.delete(tabId);
+      return true;
+    }
+    if (state.playbackState !== "playing") {
+      silentPlayingSince.delete(tabId);
+      return false;
+    }
+    let since = silentPlayingSince.get(tabId);
+    if (since === void 0) {
+      since = now;
+      silentPlayingSince.set(tabId, now);
+    }
+    const remaining = since + SILENT_PLAYBACK_GRACE_MS - now;
+    if (remaining > 0 && silentRecheckTimer === null) {
+      silentRecheckTimer = setTimeout(() => {
+        silentRecheckTimer = null;
+        broadcastSessions();
+      }, remaining + 50);
+    }
+    return remaining > 0;
+  }
   function youtubeWatchVideoId(urlStr) {
     try {
       if (!urlStr) return null;
@@ -715,7 +752,8 @@
         customTabOrder,
         pinnedTabIds: Array.from(pinnedTabIds),
         pinnedTabOrder,
-        youtubeVideoHistory: Object.fromEntries(youtubeVideoHistory)
+        youtubeVideoHistory: Object.fromEntries(youtubeVideoHistory),
+        heardTabIds: Array.from(heardTabIds)
       });
     } catch (err) {
       console.warn("[MediaControls Background] Failed to persist state:", err);
@@ -731,7 +769,8 @@
           "customTabOrder",
           "pinnedTabIds",
           "pinnedTabOrder",
-          "youtubeVideoHistory"
+          "youtubeVideoHistory",
+          "heardTabIds"
         ]),
         browser.storage.local.get(["customOrderKeys", "pinnedKeys", "customOrderUrls", "pinnedUrls", "pinnedOrderMigrated"])
       ]);
@@ -781,6 +820,11 @@
       } else {
         pinnedTabOrder = customTabOrder.filter((tabId) => pinnedTabIds.has(tabId));
       }
+      if (Array.isArray(data.heardTabIds)) {
+        for (const tabId of data.heardTabIds) {
+          if (typeof tabId === "number") heardTabIds.add(tabId);
+        }
+      }
       if (data.youtubeVideoHistory && typeof data.youtubeVideoHistory === "object") {
         for (const [tabId, urls] of Object.entries(data.youtubeVideoHistory)) {
           if (Array.isArray(urls)) {
@@ -813,6 +857,7 @@
   }
   function resolveSessions() {
     const sessionsMap = /* @__PURE__ */ new Map();
+    const now = Date.now();
     for (const [tabId, frameMap] of registry.entries()) {
       if (openTabIds.size > 0 && !openTabIds.has(tabId)) {
         registry.delete(tabId);
@@ -862,6 +907,9 @@
             frameMap.delete(chosenFrameId);
             continue;
           }
+        }
+        if (!hasAudioEvidence(tabId, tab, chosenState, now)) {
+          continue;
         }
         const history = youtubeVideoHistory.get(tabId);
         const isOrdinaryYouTubeWatch = youtubeWatchVideoId(tab?.url) && !new URL(tab.url).searchParams.has("list");
@@ -1080,6 +1128,23 @@
     } catch (_) {
     }
   }
+  async function pruneDeadFrames() {
+    const checks = [];
+    for (const [tabId, frameMap] of registry.entries()) {
+      for (const frameId of Array.from(frameMap.keys())) {
+        const ping = browser.tabs.sendMessage(tabId, { type: "query-state" }, { frameId }).then(() => {
+        }, () => {
+          const current = registry.get(tabId);
+          if (current?.get(frameId) === frameMap.get(frameId)) {
+            current?.delete(frameId);
+            if (current && current.size === 0) registry.delete(tabId);
+          }
+        });
+        checks.push(Promise.race([ping, new Promise((resolve) => setTimeout(resolve, 400))]));
+      }
+    }
+    await Promise.all(checks);
+  }
   async function refreshTabsAndInject() {
     try {
       const tabs = await browser.tabs.query({});
@@ -1105,6 +1170,9 @@
       for (const tabId of pinnedTabIds) {
         if (!currentOpenIds.has(tabId)) pinnedTabIds.delete(tabId);
       }
+      for (const tabId of heardTabIds) {
+        if (!currentOpenIds.has(tabId)) heardTabIds.delete(tabId);
+      }
       pinnedTabOrder = pinnedTabOrder.filter((id) => currentOpenIds.has(id));
       for (const tab of tabs) {
         if (!tab.id) continue;
@@ -1117,6 +1185,7 @@
         };
         recordYouTubeNavigation(tab.id, current.url, tab.url);
         await updatePinnedUrl(tab.id, current.url, tab.url);
+        noteTabAudible(tab.id, tab.audible);
         tabsInfo.set(tab.id, {
           audible: Boolean(tab.audible),
           muted: Boolean(tab.mutedInfo?.muted),
@@ -1132,6 +1201,7 @@
         browser.tabs.sendMessage(tab.id, { type: "query-state" }).catch(() => {
         });
       }
+      await pruneDeadFrames();
       void persistState();
       broadcastSessions();
     } catch (err) {
@@ -1190,6 +1260,7 @@
           };
           recordYouTubeNavigation(tabId, current.url, sender.tab.url);
           await updatePinnedUrl(tabId, current.url, sender.tab.url);
+          noteTabAudible(tabId, sender.tab.audible);
           tabsInfo.set(tabId, {
             ...current,
             audible: sender.tab.audible ?? current.audible,
@@ -1225,6 +1296,10 @@
     if (changeInfo.status === "loading" && changeInfo.url) {
       registry.delete(tabId);
     }
+    if (changeInfo.status === "loading" && !(changeInfo.audible ?? tab.audible)) {
+      heardTabIds.delete(tabId);
+      silentPlayingSince.delete(tabId);
+    }
     const newUrl = changeInfo.url || tab.url;
     const prevUrl = tabsInfo.get(tabId)?.url;
     recordYouTubeNavigation(tabId, prevUrl, newUrl);
@@ -1248,6 +1323,7 @@
       url: ""
     };
     const isAudible = changeInfo.audible ?? tab.audible ?? current.audible;
+    noteTabAudible(tabId, isAudible);
     tabsInfo.set(tabId, {
       audible: isAudible,
       muted: changeInfo.mutedInfo?.muted ?? tab.mutedInfo?.muted ?? current.muted,
@@ -1279,6 +1355,8 @@
     youtubeVideoHistory.delete(tabId);
     youtubeBackTargets.delete(tabId);
     tabChapterVideo.delete(tabId);
+    heardTabIds.delete(tabId);
+    silentPlayingSince.delete(tabId);
     persistState();
     broadcastSessions();
   });

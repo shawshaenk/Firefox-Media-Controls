@@ -584,7 +584,6 @@ scrollbar {
 
 .chapter-row.is-current {
   background: var(--play-btn-bg);
-  box-shadow: inset 2px 0 var(--slider-active);
 }
 
 .chapter-title {

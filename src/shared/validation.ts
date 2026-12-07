@@ -131,6 +131,7 @@ export function sanitizeFrameState(state: any): FrameState | null {
       : Date.now();
   const playBlocked = state.playBlocked === true;
   const buffering = state.buffering === true;
+  const ended = state.ended === true;
 
   return {
     source,
@@ -143,7 +144,8 @@ export function sanitizeFrameState(state: any): FrameState | null {
     volume: sanitizeVolume(state.volume),
     lastPlayedAt,
     playBlocked,
-    buffering
+    buffering,
+    ended
   };
 }
 

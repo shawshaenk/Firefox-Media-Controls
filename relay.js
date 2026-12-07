@@ -88,6 +88,7 @@
     const lastPlayedAt = typeof state.lastPlayedAt === "number" && isFinite(state.lastPlayedAt) ? Math.min(Date.now(), Math.max(0, state.lastPlayedAt)) : Date.now();
     const playBlocked = state.playBlocked === true;
     const buffering = state.buffering === true;
+    const ended = state.ended === true;
     return {
       source,
       metadata: sanitizeMetadata(state.metadata),
@@ -99,7 +100,8 @@
       volume: sanitizeVolume(state.volume),
       lastPlayedAt,
       playBlocked,
-      buffering
+      buffering,
+      ended
     };
   }
   function sanitizeCommand(cmd) {

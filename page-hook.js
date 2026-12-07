@@ -176,6 +176,7 @@
     ];
     const handlers = {};
     let sessionMetadata = null;
+    let sessionMetadataSource = null;
     let sessionPlaybackState = "none";
     let sessionPositionState = null;
     let hasEverPlayedMediaSession = false;
@@ -359,6 +360,7 @@
     }
     function resetSessionState() {
       sessionMetadata = null;
+      sessionMetadataSource = null;
       sessionPlaybackState = "none";
       sessionPositionState = null;
       hasEverPlayedMediaSession = false;
@@ -563,6 +565,18 @@
     function isElementSeekable(el) {
       return isFinite(el.duration) && el.duration > 0;
     }
+    function isKnownSilent(el) {
+      try {
+        if (!(el instanceof HTMLVideoElement) || el.readyState < 1) return false;
+        const hasAudio = el.mozHasAudio;
+        return typeof hasAudio === "boolean" && !hasAudio;
+      } catch (_) {
+        return false;
+      }
+    }
+    function canProduceSound(el) {
+      return !el.muted && el.volume > 0 && !isKnownSilent(el);
+    }
     function availableTrackActions() {
       const actions = [];
       if (isTrackActionAvailable("previoustrack")) {
@@ -576,13 +590,19 @@
     function evaluatePrimaryMedia() {
       const elements = pruneAndGetElements().filter((el) => !isInlinePreviewElement(el));
       const audioContexts = pruneAndGetAudioContexts();
+      if (sessionMetadataSource) {
+        const fresh = extractMetadata(sessionMetadataSource);
+        if (fresh) sessionMetadata = fresh;
+      }
       const isYouTube = typeof window !== "undefined" && window.location && (window.location.hostname.includes("youtube.com") || window.location.hostname.includes("youtu.be"));
       const playingElements = elements.filter(
         (el) => !el.paused && !el.ended
       );
-      const audiblePlaying = playingElements.filter(
-        (el) => !el.muted && el.volume > 0
-      );
+      const audiblePlaying = playingElements.filter(canProduceSound);
+      const isPlayerPage = isWatchOrPlayerPage();
+      const relevantPlaying = isPlayerPage ? playingElements : playingElements.filter((el) => audiblePlaying.includes(el) || elementsPlayedWithAudio.has(el));
+      const lastPausedLive = lastPausedElement?.deref() || null;
+      const lastPausedValid = lastPausedLive && elements.includes(lastPausedLive) ? lastPausedLive : null;
       const ytVideoId = isYouTube ? getYouTubeVideoId() : null;
       if (isYouTube && !ytVideoId && audiblePlaying.length === 0) {
         resetSessionState();
@@ -610,7 +630,7 @@
         }
       } else {
         if (!currentNavMeta && typeof navigator !== "undefined" && navigator.mediaSession?.metadata) {
-          if (playingElements.length > 0 || audiblePlaying.length > 0 || hasEverPlayedMediaSession) {
+          if (relevantPlaying.length > 0 || hasEverPlayedMediaSession) {
             const extracted = extractMetadata(navigator.mediaSession.metadata);
             if (hasValidMetadata(extracted)) {
               currentNavMeta = extracted;
@@ -618,13 +638,12 @@
           }
         }
         if (currentPlaybackState === "none" && typeof navigator !== "undefined" && navigator.mediaSession?.playbackState) {
-          if (playingElements.length > 0 || audiblePlaying.length > 0) {
+          if (relevantPlaying.length > 0) {
             currentPlaybackState = navigator.mediaSession.playbackState;
           }
         }
       }
-      const isPlayerPage = isWatchOrPlayerPage();
-      if (!hasConfirmedPlayback && (isPlayerPage || elements.length > 0) && isAutoplayDenied(activePrimaryElement || elements[0] || null) === true) {
+      if (!hasConfirmedPlayback && isPlayerPage && isAutoplayDenied(activePrimaryElement || elements[0] || null) === true) {
         autoplayBlocked = true;
       }
       if (!hasValidMetadata(currentNavMeta) && isPlayerPage && elements.length > 0) {
@@ -667,14 +686,15 @@
         hasConfirmedPlayback = true;
         hasEverPlayedMediaSession = true;
       }
-      const mediaSessionPlaying = !autoplayBlocked && (audiblePlaying.length > 0 || playingElements.length > 0 && hasEverPlayedMediaSession || sessionPlaybackState !== "paused" && currentPlaybackState === "playing" && (playingElements.length > 0 || isPlayerPage));
+      const endedHint = playingElements.length === 0 && (elements.some((el) => el.ended) || isYouTube && isYtEnded());
+      const mediaSessionPlaying = !autoplayBlocked && !endedHint && (audiblePlaying.length > 0 || relevantPlaying.length > 0 && hasEverPlayedMediaSession || sessionPlaybackState !== "paused" && currentPlaybackState === "playing" && (relevantPlaying.length > 0 || isPlayerPage));
       const mediaSessionPaused = canShowPaused && !mediaSessionPlaying && (currentPlaybackState === "paused" || sessionPlaybackState === "paused" || autoplayBlocked || playingElements.length === 0 || !audiblePlaying.length);
       if (hasMediaMeta && (mediaSessionPlaying || mediaSessionPaused)) {
         if (mediaSessionPlaying) {
           hasEverPlayedMediaSession = true;
           lastPlayedAtEpoch = Date.now();
         }
-        const primaryEl = audiblePlaying[0] || playingElements[0] || elements.find((el) => elementsPlayedWithAudio.has(el)) || (canShowPaused ? elements[0] : null) || null;
+        const primaryEl = audiblePlaying[0] || relevantPlaying[0] || lastPausedValid || elements.find((el) => elementsPlayedWithAudio.has(el) && !el.ended) || elements.find((el) => elementsPlayedWithAudio.has(el)) || (canShowPaused ? elements[0] : null) || null;
         activePrimaryElement = primaryEl;
         activeAudioContext = null;
         const pState = mediaSessionPlaying ? "playing" : "paused";
@@ -759,6 +779,20 @@
           actionsSet.add("seekbackward");
           actionsSet.add("seekforward");
         }
+        let sitePositionAtEnd = true;
+        if (sessionPositionState && sessionPositionState.duration > 0 && isFinite(sessionPositionState.duration)) {
+          const elapsed = sessionPlaybackState === "playing" ? Math.max(0, (Date.now() - sessionPositionState.updatedAt) / 1e3) * (sessionPositionState.playbackRate || 0) : 0;
+          sitePositionAtEnd = sessionPositionState.position + elapsed >= sessionPositionState.duration - 1;
+        }
+        const ended = !mediaSessionPlaying && !isLive && sitePositionAtEnd && isPrimaryEnded(primaryEl, isYouTube);
+        if (ended && position && position.duration > 0) {
+          position = {
+            ...position,
+            position: position.duration,
+            playbackRate: 0,
+            updatedAt: Date.now()
+          };
+        }
         postState({
           source: "mediasession",
           metadata: currentNavMeta,
@@ -769,7 +803,8 @@
           seekable: isSeekable,
           volume: getPrimaryVolumeState(),
           lastPlayedAt: lastPlayedAtEpoch,
-          playBlocked: autoplayBlocked
+          playBlocked: autoplayBlocked,
+          ended
         });
         return;
       }
@@ -778,7 +813,7 @@
         const durB = isFinite(b.duration) ? b.duration : 0;
         return durB - durA;
       });
-      const candidatePlaying = !autoplayBlocked || realPlaybackActive ? audiblePlayingSorted[0] || (hasEverPlayedMediaSession ? playingElements[0] : null) || null : null;
+      const candidatePlaying = !autoplayBlocked || realPlaybackActive ? audiblePlayingSorted[0] || (hasEverPlayedMediaSession ? relevantPlaying[0] : null) || null : null;
       if (candidatePlaying) {
         activePrimaryElement = candidatePlaying;
         activeAudioContext = null;
@@ -813,8 +848,81 @@
         });
         return;
       }
-      const candidatePaused = lastPausedElement?.deref() || (activePrimaryElement?.paused && !activePrimaryElement.ended ? activePrimaryElement : null) || (autoplayBlocked ? elements[0] : null);
-      const pausedEl = candidatePaused && (elementsPlayedWithAudio.has(candidatePaused) || candidatePaused.currentTime > 0.5 && !candidatePaused.muted || autoplayBlocked) ? candidatePaused : null;
+      const endedEl = lastPausedValid ? lastPausedValid.ended && elementsPlayedWithAudio.has(lastPausedValid) ? lastPausedValid : null : elements.find((el) => el.ended && elementsPlayedWithAudio.has(el)) || null;
+      const ytEndedWithoutElement = isYouTube && isYtEnded() && !endedEl && elements.length === 0;
+      if (endedEl || ytEndedWithoutElement) {
+        const target = endedEl;
+        activePrimaryElement = target;
+        activeAudioContext = null;
+        let endedPosition = null;
+        if (target) {
+          let dur = isFinite(target.duration) ? target.duration : 0;
+          let pos = target.currentTime || 0;
+          if ((!dur || isNaN(dur)) && isYouTube) {
+            try {
+              const yt = getYtPlayer();
+              if (typeof yt?.getDuration === "function") {
+                const ytDur = yt.getDuration();
+                if (typeof ytDur === "number" && isFinite(ytDur) && ytDur > 0) dur = ytDur;
+              }
+              if (typeof yt?.getCurrentTime === "function") {
+                const ytPos = yt.getCurrentTime();
+                if (typeof ytPos === "number" && isFinite(ytPos)) pos = ytPos;
+              }
+            } catch (_) {
+            }
+          }
+          if (dur > 0) pos = dur;
+          endedPosition = {
+            duration: dur,
+            position: pos,
+            playbackRate: 0,
+            updatedAt: Date.now()
+          };
+        } else if (isYouTube) {
+          try {
+            const ytDur = getYtPlayer()?.getDuration?.();
+            if (typeof ytDur === "number" && isFinite(ytDur) && ytDur > 0) {
+              endedPosition = {
+                duration: ytDur,
+                position: ytDur,
+                playbackRate: 0,
+                updatedAt: Date.now()
+              };
+            }
+          } catch (_) {
+          }
+        }
+        const endedSeekable = Boolean(
+          endedPosition && endedPosition.duration > 0 || target && isElementSeekable(target)
+        );
+        const endedActions = ["play", "pause", ...availableTrackActions()];
+        if (endedSeekable) {
+          endedActions.push("seekto", "seekbackward", "seekforward");
+        }
+        postState({
+          source: "element",
+          metadata: currentNavMeta && hasValidMetadata(currentNavMeta) ? currentNavMeta : {
+            title: document.title || "Media",
+            artist: "",
+            album: "",
+            artwork: []
+          },
+          playbackState: "paused",
+          position: endedPosition,
+          actions: endedActions,
+          isLive: false,
+          seekable: endedSeekable,
+          volume: getPrimaryVolumeState(),
+          lastPlayedAt: lastPlayedAtEpoch,
+          playBlocked: autoplayBlocked,
+          ended: true
+        });
+        return;
+      }
+      const blockedOnPlayerPage = autoplayBlocked && isPlayerPage;
+      const candidatePaused = lastPausedValid || (activePrimaryElement?.paused && !activePrimaryElement.ended ? activePrimaryElement : null) || (blockedOnPlayerPage ? elements[0] : null);
+      const pausedEl = candidatePaused && (elementsPlayedWithAudio.has(candidatePaused) || blockedOnPlayerPage) ? candidatePaused : null;
       if (pausedEl && elements.includes(pausedEl) && !pausedEl.ended) {
         activePrimaryElement = pausedEl;
         activeAudioContext = null;
@@ -882,15 +990,26 @@
           activePrimaryElement = null;
         }
         const previous = currentFrameState;
+        const preservedEnded = Boolean(
+          previous.ended || isPrimaryEnded(activePrimaryElement, isYouTube) || previous.position && previous.position.duration > 0 && previous.position.position >= previous.position.duration - 0.5 && previous.playbackState === "paused"
+        );
+        let preservedPosition = previous.position ? {
+          ...previous.position,
+          playbackRate: 0,
+          updatedAt: Date.now()
+        } : null;
+        if (preservedEnded && preservedPosition && preservedPosition.duration > 0) {
+          preservedPosition = {
+            ...preservedPosition,
+            position: preservedPosition.duration
+          };
+        }
         postState({
           ...previous,
           playbackState: "paused",
           playBlocked: autoplayBlocked,
-          position: previous.position ? {
-            ...previous.position,
-            playbackRate: 0,
-            updatedAt: Date.now()
-          } : null,
+          ended: preservedEnded,
+          position: preservedPosition,
           volume: getPrimaryVolumeState() ?? previous.volume ?? null,
           actions: Array.from(/* @__PURE__ */ new Set([
             ...Object.keys(handlers).filter(
@@ -1243,6 +1362,27 @@
       }
       return false;
     }
+    function isYtEnded() {
+      try {
+        const yt = getYtPlayer();
+        if (yt && typeof yt.getPlayerState === "function") {
+          try {
+            return yt.getPlayerState() === 0;
+          } catch (_) {
+          }
+        }
+      } catch (_) {
+      }
+      return false;
+    }
+    function isPrimaryEnded(primaryEl, isYouTubePage) {
+      try {
+        if (primaryEl && primaryEl.ended) return true;
+      } catch (_) {
+      }
+      if (isYouTubePage && isYtEnded()) return true;
+      return false;
+    }
     function clampVolume01(value) {
       if (typeof value !== "number" || !isFinite(value)) return null;
       if (value <= 0) return 0;
@@ -1266,6 +1406,179 @@
         return activePrimaryElement && !isInlinePreviewElement(activePrimaryElement) ? activePrimaryElement : els[0] || null;
       } catch (_) {
         return activePrimaryElement || null;
+      }
+    }
+    const VOLUME_WORDS = /volume|lautst|volumen|громк|音量|볼륨/i;
+    const VOLUME_CONTROL_SELECTOR = 'input[type="range"], [role="slider"]';
+    let cachedVolumeControl = null;
+    let volumeControlScannedAt = -Infinity;
+    let volumeCommandGeneration = 0;
+    function ownVolumeLabel(el) {
+      const parts = [];
+      for (const name of ["aria-label", "title", "name", "data-testid", "data-a-target"]) {
+        const value = el.getAttribute(name);
+        if (value) parts.push(value);
+      }
+      if (el.id) parts.push(el.id);
+      const labelledBy = el.getAttribute("aria-labelledby");
+      if (labelledBy) {
+        for (const id of labelledBy.split(/\s+/)) {
+          const text = document.getElementById(id)?.textContent;
+          if (text) parts.push(text);
+        }
+      }
+      if (el instanceof HTMLInputElement) {
+        for (const label of Array.from(el.labels || [])) {
+          if (label.textContent) parts.push(label.textContent);
+        }
+      }
+      return parts.join(" ");
+    }
+    function describesVolume(el) {
+      const label = ownVolumeLabel(el);
+      if (label.trim()) return VOLUME_WORDS.test(label);
+      let node = el.parentElement;
+      for (let depth = 0; node && depth < 4; depth++, node = node.parentElement) {
+        if (node === document.body || node === document.documentElement) break;
+        const hint = [
+          node.getAttribute("aria-label"),
+          node.getAttribute("data-testid"),
+          node.id,
+          typeof node.className === "string" ? node.className : ""
+        ].join(" ");
+        if (VOLUME_WORDS.test(hint)) return true;
+      }
+      return false;
+    }
+    function isRenderedControl(el) {
+      try {
+        return el.getClientRects().length > 0;
+      } catch (_) {
+        return false;
+      }
+    }
+    function isControlNearMedia(control, media) {
+      let node = control.parentElement;
+      for (let depth = 0; node && depth < 8; depth++, node = node.parentElement) {
+        if (node === document.body || node === document.documentElement) return false;
+        if (node.contains(media)) return true;
+      }
+      return false;
+    }
+    function collectVolumeControls(root, out) {
+      try {
+        out.push(...Array.from(root.querySelectorAll(VOLUME_CONTROL_SELECTOR)));
+        const all = root.querySelectorAll("*");
+        for (let i = 0; i < all.length; i++) {
+          const shadow = all[i].shadowRoot;
+          if (shadow) collectVolumeControls(shadow, out);
+        }
+      } catch (_) {
+      }
+    }
+    function findSiteVolumeControl(forceScan = false) {
+      const cached = cachedVolumeControl?.deref();
+      if (cached && cached.isConnected) return cached;
+      cachedVolumeControl = null;
+      const now = Date.now();
+      if (!forceScan && now - volumeControlScannedAt < 2e3) return null;
+      volumeControlScannedAt = now;
+      const found = [];
+      collectVolumeControls(document, found);
+      const candidates = found.filter(describesVolume);
+      if (candidates.length === 0) return null;
+      const media = getPrimaryElementForVolume();
+      const near = media ? candidates.filter((c) => isControlNearMedia(c, media)) : [];
+      let pool = near;
+      if (pool.length === 0) {
+        const mediaCount = pruneAndGetElements().length;
+        if (media && media.isConnected && mediaCount > 1 && !isWatchOrPlayerPage()) return null;
+        pool = candidates;
+      }
+      const choice = pool.find(isRenderedControl) || pool[0];
+      cachedVolumeControl = new WeakRef(choice);
+      return choice;
+    }
+    function numberAttr(el, name) {
+      const raw = el.getAttribute(name);
+      if (raw === null || raw.trim() === "") return null;
+      const value = Number(raw);
+      return isFinite(value) ? value : null;
+    }
+    function controlRange(el) {
+      if (el instanceof HTMLInputElement) {
+        const min = el.min !== "" && isFinite(Number(el.min)) ? Number(el.min) : 0;
+        const max = el.max !== "" && isFinite(Number(el.max)) ? Number(el.max) : 100;
+        const value = el.value !== "" && isFinite(Number(el.value)) ? Number(el.value) : null;
+        return { min, max, value };
+      }
+      return {
+        min: numberAttr(el, "aria-valuemin") ?? 0,
+        max: numberAttr(el, "aria-valuemax") ?? 100,
+        value: numberAttr(el, "aria-valuenow")
+      };
+    }
+    function readControlLevel(el) {
+      const { min, max, value } = controlRange(el);
+      if (value === null || !(max > min)) return null;
+      return clampVolume01((value - min) / (max - min));
+    }
+    function controlTolerance(el) {
+      const { min, max } = controlRange(el);
+      if (el instanceof HTMLInputElement && el.step && el.step !== "any" && max > min) {
+        const step = Number(el.step);
+        if (isFinite(step) && step > 0) return step / (max - min) / 2 + 0.01;
+      }
+      return 0.06;
+    }
+    function writeControlLevel(el, level) {
+      const { min, max } = controlRange(el);
+      if (!(max > min)) return false;
+      const target = min + level * (max - min);
+      try {
+        if (el instanceof HTMLInputElement) {
+          const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")?.set;
+          if (setter) setter.call(el, String(target));
+          else el.value = String(target);
+          el.dispatchEvent(new Event("input", { bubbles: true }));
+          el.dispatchEvent(new Event("change", { bubbles: true }));
+          return true;
+        }
+        const rect = el.getBoundingClientRect();
+        if (!(rect.width > 0) || !(rect.height > 0)) return false;
+        const vertical = el.getAttribute("aria-orientation") === "vertical";
+        const clientX = vertical ? rect.left + rect.width / 2 : rect.left + level * rect.width;
+        const clientY = vertical ? rect.bottom - level * rect.height : rect.top + rect.height / 2;
+        const base = { bubbles: true, cancelable: true, composed: true, clientX, clientY, button: 0, view: window };
+        const pointer = { pointerId: 1, isPrimary: true, pointerType: "mouse" };
+        const Pointer = typeof PointerEvent === "function" ? PointerEvent : MouseEvent;
+        const fire = (event) => {
+          try {
+            el.dispatchEvent(event);
+          } catch (_) {
+          }
+        };
+        fire(new Pointer("pointerdown", { ...base, ...pointer, buttons: 1 }));
+        fire(new MouseEvent("mousedown", { ...base, buttons: 1 }));
+        fire(new Pointer("pointermove", { ...base, ...pointer, buttons: 1 }));
+        fire(new MouseEvent("mousemove", { ...base, buttons: 1 }));
+        fire(new Pointer("pointerup", { ...base, ...pointer, buttons: 0 }));
+        fire(new MouseEvent("mouseup", { ...base, buttons: 0 }));
+        fire(new MouseEvent("click", { ...base, buttons: 0 }));
+        return true;
+      } catch (_) {
+        return false;
+      }
+    }
+    function setElementVolume(level) {
+      try {
+        const el = getPrimaryElementForVolume();
+        if (!el) return false;
+        el.volume = level;
+        if (level > 0 && el.muted) el.muted = false;
+        return true;
+      } catch (_) {
+        return false;
       }
     }
     function getPrimaryVolumeState() {
@@ -1296,10 +1609,16 @@
           } catch (_) {
           }
         }
+        const control = findSiteVolumeControl();
+        if (control) {
+          const level = readControlLevel(control);
+          if (level !== null) {
+            return { level, mediaMuted: Boolean(el?.muted) };
+          }
+        }
         if (el) {
           try {
-            const rawLevel = el.volume;
-            const level = clampVolume01(rawLevel);
+            const level = clampVolume01(el.volume);
             if (level === null) return null;
             return { level, mediaMuted: Boolean(el.muted) };
           } catch (_) {
@@ -1313,28 +1632,45 @@
     function setPrimaryVolumeLevel(level01) {
       const level = clampVolume01(level01);
       if (level === null) return false;
-      let handled = false;
+      const generation = ++volumeCommandGeneration;
       if (isYouTubeHost()) {
         try {
           const yt = getYtPlayer();
           if (yt && typeof yt.setVolume === "function") {
             yt.setVolume(Math.round(level * 100));
-            handled = true;
+            if (level > 0 && typeof yt.isMuted === "function" && yt.isMuted() && typeof yt.unMute === "function") {
+              yt.unMute();
+            }
+            return true;
           }
         } catch (_) {
         }
       }
+      const control = findSiteVolumeControl(true);
+      if (control && writeControlLevel(control, level)) {
+        window.setTimeout(() => {
+          if (generation !== volumeCommandGeneration) return;
+          const applied = readControlLevel(control);
+          if (applied === null || Math.abs(applied - level) > controlTolerance(control)) {
+            cachedVolumeControl = null;
+            setElementVolume(level);
+          }
+          scheduleEvaluation();
+        }, 150);
+        return true;
+      }
+      return setElementVolume(level);
+    }
+    function tryPlayElement(el) {
       try {
-        const el = getPrimaryElementForVolume();
-        if (el) {
-          el.volume = level;
-          handled = true;
+        if (el.ended) {
+          try {
+            el.currentTime = 0;
+          } catch (_) {
+          }
         }
       } catch (_) {
       }
-      return handled;
-    }
-    function tryPlayElement(el) {
       let p;
       try {
         p = el.play();
@@ -1411,9 +1747,23 @@
     }
     function playYouTubeOnce(preferElement = false, forcePlay = false) {
       const el = activePrimaryElement || pruneAndGetElements().find((candidate) => !isInlinePreviewElement(candidate)) || document.querySelector("video, audio");
+      const wasEnded = Boolean(el && !isInlinePreviewElement(el) && el.ended || isYtEnded());
       if (el && !isInlinePreviewElement(el)) {
         registerElement(el);
         if (!forcePlay && !el.paused && !el.ended) return true;
+        if (wasEnded) {
+          try {
+            const yt2 = getYtPlayer();
+            if (yt2 && typeof yt2.seekTo === "function") {
+              yt2.seekTo(0, true);
+            }
+          } catch (_) {
+          }
+          try {
+            el.currentTime = 0;
+          } catch (_) {
+          }
+        }
         if (preferElement && tryPlayElement(el)) return true;
       }
       const yt = getYtPlayer();
@@ -1459,6 +1809,68 @@
     function tryColdYouTubePlayOnce() {
       if (autoplayBlocked) return false;
       return playYouTubeOnce();
+    }
+    function seekToTime(seekTime, isYouTube) {
+      let handled = false;
+      if (isYouTube) {
+        try {
+          const yt = getYtPlayer();
+          if (yt && typeof yt.seekTo === "function") {
+            yt.seekTo(seekTime, true);
+            handled = true;
+          }
+        } catch (_) {
+        }
+      }
+      const handler = handlers["seekto"];
+      if (handler) {
+        try {
+          handler({ action: "seekto", seekTime, fastSeek: false });
+          handled = true;
+        } catch (_) {
+        }
+      }
+      const elements = pruneAndGetElements().filter((el2) => !isInlinePreviewElement(el2));
+      const el = activePrimaryElement || elements[0];
+      if (el) {
+        try {
+          const maxDur = isFinite(el.duration) ? el.duration : seekTime;
+          el.currentTime = Math.max(0, Math.min(seekTime, maxDur));
+          handled = true;
+        } catch (_) {
+        }
+      }
+      return handled;
+    }
+    function currentTimeline(isYouTube) {
+      if (isYouTube) {
+        try {
+          const yt = getYtPlayer();
+          const position = yt?.getCurrentTime?.();
+          const duration = yt?.getDuration?.();
+          if (typeof position === "number" && isFinite(position)) {
+            return {
+              position,
+              duration: typeof duration === "number" && isFinite(duration) ? duration : 0
+            };
+          }
+        } catch (_) {
+        }
+      }
+      const sitePosition = sessionPositionState && isFinite(sessionPositionState.duration) && sessionPositionState.duration > 0 ? sessionPositionState : null;
+      const elements = pruneAndGetElements().filter((candidate) => !isInlinePreviewElement(candidate));
+      const el = activePrimaryElement || elements[0];
+      if (el && isFinite(el.currentTime) && (!sitePosition || isFinite(el.duration) && Math.abs(el.duration - sitePosition.duration) <= 2)) {
+        return { position: el.currentTime, duration: isFinite(el.duration) ? el.duration : 0 };
+      }
+      if (sitePosition) {
+        const elapsed = currentFrameState?.playbackState === "playing" ? Math.max(0, (Date.now() - sitePosition.updatedAt) / 1e3) * (sitePosition.playbackRate || 0) : 0;
+        return {
+          position: Math.min(sitePosition.duration, sitePosition.position + elapsed),
+          duration: sitePosition.duration
+        };
+      }
+      return null;
     }
     function executeCommand(cmd) {
       const state = currentFrameState;
@@ -1664,59 +2076,26 @@
         return handled;
       }
       if (cmd.action === "seekto") {
-        let handled = false;
-        const seekTime = cmd.seekTime ?? 0;
-        if (isYouTube) {
-          try {
-            const yt = document.getElementById("movie_player");
-            if (yt && typeof yt.seekTo === "function") {
-              yt.seekTo(seekTime, true);
-              handled = true;
-            }
-          } catch (_) {
-          }
-        }
-        const handler = handlers["seekto"];
-        if (handler) {
-          try {
-            handler({ action: "seekto", seekTime, fastSeek: false });
-            handled = true;
-          } catch (_) {
-          }
-        }
-        const elements = pruneAndGetElements().filter((el2) => !isInlinePreviewElement(el2));
-        const el = activePrimaryElement || elements[0];
-        if (el) {
-          try {
-            const maxDur = isFinite(el.duration) ? el.duration : seekTime;
-            el.currentTime = Math.max(0, Math.min(seekTime, maxDur));
-            handled = true;
-          } catch (_) {
-          }
-        }
+        const handled = seekToTime(cmd.seekTime ?? 0, isYouTube);
         scheduleEvaluation();
         return handled;
       }
       if (cmd.action === "seekbackward" || cmd.action === "seekforward") {
         const offset = cmd.offset ?? 10;
+        const delta = cmd.action === "seekforward" ? offset : -offset;
         let handled = false;
-        const handler = handlers[cmd.action];
-        if (handler) {
-          try {
-            handler({ action: cmd.action, seekOffset: offset });
-            handled = true;
-          } catch (_) {
-          }
-        }
-        const elements = pruneAndGetElements().filter((el2) => !isInlinePreviewElement(el2));
-        const el = activePrimaryElement || elements[0];
-        if (el) {
-          try {
-            const delta = cmd.action === "seekforward" ? offset : -offset;
-            const maxDur = isFinite(el.duration) ? el.duration : (el.currentTime || 0) + delta;
-            el.currentTime = Math.max(0, Math.min(maxDur, (el.currentTime || 0) + delta));
-            handled = true;
-          } catch (_) {
+        const timeline = currentTimeline(isYouTube);
+        if (timeline) {
+          const target = Math.max(0, timeline.position + delta);
+          handled = seekToTime(timeline.duration > 0 ? Math.min(target, timeline.duration) : target, isYouTube);
+        } else {
+          const handler = handlers[cmd.action];
+          if (handler) {
+            try {
+              handler({ action: cmd.action, seekOffset: offset });
+              handled = true;
+            } catch (_) {
+            }
           }
         }
         scheduleEvaluation();
@@ -1786,6 +2165,7 @@
             set(val) {
               try {
                 sessionMetadata = extractMetadata(val);
+                sessionMetadataSource = val || null;
                 scheduleEvaluation();
               } catch (_) {
               }
@@ -1835,11 +2215,15 @@
               Object.defineProperty(MediaMetadata.prototype, prop, {
                 ...desc,
                 set(v) {
+                  const result = origSet.call(this, v);
                   try {
+                    if (navigator.mediaSession?.metadata === this) {
+                      sessionMetadataSource = this;
+                    }
                     scheduleEvaluation();
                   } catch (_) {
                   }
-                  return origSet.call(this, v);
+                  return result;
                 }
               });
             }
@@ -1867,7 +2251,8 @@
       if (target && target instanceof HTMLMediaElement) {
         if (isInlinePreviewElement(target)) return;
         registerElement(target);
-        const hasAudio = !target.muted && target.volume > 0;
+        const hasAudio = canProduceSound(target);
+        const countsAsMedia = hasAudio || elementsPlayedWithAudio.has(target) || isWatchOrPlayerPage();
         if (e.type === "playing") {
           pendingColdPlayUntil = 0;
           if (hasAudio || hadTrustedGesture) {
@@ -1877,10 +2262,12 @@
           if (hasAudio) {
             elementsPlayedWithAudio.add(target);
           }
-          hasEverPlayedMediaSession = true;
-          sessionPlaybackState = "playing";
+          if (countsAsMedia) {
+            hasEverPlayedMediaSession = true;
+            sessionPlaybackState = "playing";
+          }
         } else if (e.type === "play") {
-          if (!autoplayBlocked) {
+          if (!autoplayBlocked && countsAsMedia) {
             if (hasAudio) {
               elementsPlayedWithAudio.add(target);
             }
@@ -1894,6 +2281,10 @@
             elementsPlayedWithAudio.add(target);
             lastPausedElement = new WeakRef(target);
             lastPausedTime = Date.now();
+          }
+        } else if (e.type === "ended") {
+          if (!activePrimaryElement || activePrimaryElement === target) {
+            sessionPlaybackState = "paused";
           }
         } else if (e.type === "emptied") {
           if (lastPausedElement?.deref() === target) {
@@ -1925,15 +2316,18 @@
       if (target && target instanceof HTMLMediaElement) {
         if (isInlinePreviewElement(target)) return;
         registerElement(target);
-        if (target.currentTime > 0.1 && !target.paused && (hadTrustedGesture || !target.muted && target.volume > 0)) {
+        const hasAudio = canProduceSound(target);
+        if (target.currentTime > 0.1 && !target.paused && (hadTrustedGesture || hasAudio)) {
           if (autoplayBlocked) {
             autoplayBlocked = false;
           }
           hasConfirmedPlayback = true;
-          hasEverPlayedMediaSession = true;
-          sessionPlaybackState = "playing";
+          if (hasAudio || elementsPlayedWithAudio.has(target) || isWatchOrPlayerPage()) {
+            hasEverPlayedMediaSession = true;
+            sessionPlaybackState = "playing";
+          }
         }
-        if (!target.muted && target.volume > 0 && !target.paused) {
+        if (hasAudio && !target.paused) {
           elementsPlayedWithAudio.add(target);
         }
         if (!currentFrameState || currentFrameState.playbackState !== "playing") {
@@ -1943,6 +2337,11 @@
     };
     document.addEventListener("timeupdate", handleTimeUpdate, { capture: true, passive: true });
     window.addEventListener("timeupdate", handleTimeUpdate, { capture: true, passive: true });
+    const handleVolumeInput = (e) => {
+      if (e.target && e.target === cachedVolumeControl?.deref()) scheduleEvaluation();
+    };
+    document.addEventListener("input", handleVolumeInput, true);
+    document.addEventListener("change", handleVolumeInput, true);
     try {
       const origAttachShadow = Element.prototype.attachShadow;
       Element.prototype.attachShadow = function(init) {
@@ -1965,6 +2364,10 @@
           let trackControlsChanged = false;
           for (const m of mutations) {
             if (m.type === "attributes") {
+              if (m.attributeName === "aria-valuenow") {
+                if (m.target === cachedVolumeControl?.deref()) trackControlsChanged = true;
+                continue;
+              }
               if (m.target instanceof Element && m.target.matches(TRACK_CONTROL_SELECTOR)) {
                 trackControlsChanged = true;
               }
@@ -2002,7 +2405,7 @@
           childList: true,
           subtree: true,
           attributes: true,
-          attributeFilter: ["disabled", "aria-disabled", "data-disabled", "hidden", "class", "style"]
+          attributeFilter: ["disabled", "aria-disabled", "data-disabled", "hidden", "class", "style", "aria-valuenow"]
         });
       } catch (_) {
       }

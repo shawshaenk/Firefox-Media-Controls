@@ -26,6 +26,7 @@
     skip_next: "M660-280v-400q0-17 11.5-28.5T700-720q17 0 28.5 11.5T740-680v400q0 17-11.5 28.5T700-240q-17 0-28.5-11.5T660-280Zm-440-35v-330q0-18 12-29t28-11q5 0 11 1t11 5l248 166q9 6 13.5 14.5T548-480q0 10-4.5 18.5T530-447L282-281q-5 4-11 5t-11 1q-16 0-28-11t-12-29Z",
     pause: "M640-200q-33 0-56.5-23.5T560-280v-400q0-33 23.5-56.5T640-760q33 0 56.5 23.5T720-680v400q0 33-23.5 56.5T640-200Zm-320 0q-33 0-56.5-23.5T240-280v-400q0-33 23.5-56.5T320-760q33 0 56.5 23.5T400-680v400q0 33-23.5 56.5T320-200Z",
     play_arrow: "M320-273v-414q0-17 12-28.5t28-11.5q5 0 10.5 1.5T381-721l326 207q9 6 13.5 15t4.5 19q0 10-4.5 19T707-446L381-239q-5 3-10.5 4.5T360-233q-16 0-28-11.5T320-273Z",
+    replay: "M480-80q-75 0-140.5-28.5t-114-77q-48.5-48.5-77-114T120-440h80q0 117 81.5 198.5T480-160q117 0 198.5-81.5T760-440q0-117-81.5-198.5T480-720h-6l62 62-56 58-160-160 160-160 56 58-62 62h6q75 0 140.5 28.5t114 77q48.5 48.5 77 114T840-440q0 75-28.5 140.5t-77 114q-48.5 48.5-114 77T480-80Z",
     volume_up: "M760-481q0-83-44-151.5T598-735q-15-7-22-21.5t-2-29.5q6-16 21.5-23t31.5 0q97 43 155 131.5T840-481q0 108-58 196.5T627-153q-16 7-31.5 0T574-176q-5-15 2-29.5t22-21.5q74-34 118-102.5T760-481ZM280-360H160q-17 0-28.5-11.5T120-400v-160q0-17 11.5-28.5T160-600h120l132-132q19-19 43.5-8.5T480-703v446q0 27-24.5 37.5T412-228L280-360Zm380-120q0 42-19 79.5T591-339q-10 6-20.5.5T560-356v-250q0-12 10.5-17.5t20.5.5q31 25 50 63t19 80Z",
     volume_off: "M671-177q-11 7-22 13t-23 11q-15 7-30.5 0T574-176q-6-15 1.5-29.5T598-227q7-3 13-6.5t12-7.5L480-368v111q0 27-24.5 37.5T412-228L280-360H160q-17 0-28.5-11.5T120-400v-160q0-17 11.5-28.5T160-600h88L84-764q-11-11-11-28t11-28q11-11 28-11t28 11l680 680q11 11 11 28t-11 28q-11 11-28 11t-28-11l-93-93Zm89-304q0-83-44-151.5T598-735q-15-7-22-21.5t-2-29.5q6-16 21.5-23t31.5 0q97 43 155 131t58 197q0 33-6 65.5T817-353q-8 22-24.5 27.5t-30.5.5q-14-5-22.5-18t-.5-30q11-26 16-52.5t5-55.5ZM591-623q33 21 51 63t18 80v10q0 5-1 10-2 13-14 17t-22-6l-51-51q-6-6-9-13.5t-3-15.5v-77q0-12 10.5-17.5t20.5.5Zm-201-59q-6-6-6-14t6-14l22-22q19-19 43.5-8.5T480-703v63q0 14-12 19t-22-5l-56-56Z"
   };
@@ -138,6 +139,15 @@
     if (session.state?.playbackState === "playing") return true;
     if (session.state?.playbackState === "paused") return false;
     return session.audible;
+  }
+  function isSessionEnded(session) {
+    if (session.degraded) return false;
+    if (session.state?.ended === true) return true;
+    const pos = session.state?.position;
+    if (!pos || session.state?.isLive) return false;
+    if (session.state?.playbackState !== "paused") return false;
+    if (!pos.duration || pos.duration <= 0 || !isFinite(pos.duration)) return false;
+    return pos.position >= pos.duration - 0.5;
   }
   function sendFocus(tabId) {
     if (port) {
@@ -513,6 +523,29 @@
       const current = cardDom.session;
       if (current.degraded) {
         sendMute(current.tabId, !current.muted);
+      } else if (isSessionEnded(current) && (!cardDom.pendingPlayback || cardDom.pendingPlayback.state !== "playing")) {
+        const dur = current.state?.position?.duration || 0;
+        if (dur > 0 && isFinite(dur)) {
+          commitSeekPosition(cardDom, 0, dur);
+        } else {
+          sendCommand(current.tabId, current.frameId, {
+            action: "seekto",
+            seekTime: 0
+          });
+        }
+        sendCommand(current.tabId, current.frameId, {
+          action: "play"
+        });
+        const isSpotify = current.hostname === "open.spotify.com";
+        const pending = {
+          state: "playing",
+          expiresAt: Date.now() + (isSpotify ? 2500 : 900),
+          confirmedAt: null,
+          settleMs: isSpotify ? 500 : 0
+        };
+        cardDom.pendingPlayback = pending;
+        updatePlayButton(cardDom);
+        window.setTimeout(() => reconcilePendingPlayback(cardDom, pending), 100);
       } else {
         const isPlaying = cardDom.pendingPlayback ? cardDom.pendingPlayback.state === "playing" : isSessionPlaying(current);
         const requestedState = isPlaying ? "paused" : "playing";
@@ -588,6 +621,8 @@
     };
     sliderContainer.addEventListener("pointerdown", (e) => {
       e.stopPropagation();
+      const dur = cardDom.session.state?.position?.duration || 0;
+      if (!(dur > 0) || !isFinite(dur)) return;
       sliderContainer.setPointerCapture(e.pointerId);
       cardDom.isDragging = true;
       updateSliderFromPointer(e);
@@ -604,6 +639,7 @@
         e.preventDefault();
         cardDom.isDragging = false;
         const dur = cardDom.session.state?.position?.duration || 0;
+        if (!(dur > 0) || !isFinite(dur)) return;
         const targetTime = cardDom.dragPct * dur;
         commitSeekPosition(cardDom, targetTime, dur);
       }
@@ -622,7 +658,7 @@
     });
     sliderContainer.addEventListener("keydown", (e) => {
       const pos = cardDom.session.state?.position;
-      if (!pos || !pos.duration || pos.duration <= 0) return;
+      if (!pos || !(pos.duration > 0) || !isFinite(pos.duration)) return;
       const dur = pos.duration;
       let current = cardDom.lastInterpolatedPos;
       let step = 0;
@@ -922,14 +958,17 @@
       return;
     }
     if (card.pendingVolume) {
-      if (Math.abs(vol.level - card.pendingVolume.level) <= 0.02) {
+      if (Math.abs(effectiveVolume(vol) - card.pendingVolume.level) <= 0.06) {
         card.pendingVolume = null;
       } else {
         paintVolumeSlider(card.volumeSlider, card.volumeLabel, card.pendingVolume.level * 100);
         return;
       }
     }
-    paintVolumeSlider(card.volumeSlider, card.volumeLabel, Math.min(1, Math.max(0, vol.level)) * 100);
+    paintVolumeSlider(card.volumeSlider, card.volumeLabel, effectiveVolume(vol) * 100);
+  }
+  function effectiveVolume(vol) {
+    return vol.mediaMuted ? 0 : Math.min(1, Math.max(0, vol.level));
   }
   function setChaptersOpen(card, open) {
     card.chaptersOpen = open;
@@ -1117,6 +1156,16 @@
     const blocked = session.state?.playBlocked === true;
     const buffering = session.state?.buffering === true;
     const isPlaying = card.pendingPlayback ? card.pendingPlayback.state === "playing" : isSessionPlaying(session);
+    const isEnded = !isPlaying && isSessionEnded(session);
+    if (isEnded) {
+      card.playBtn.classList.remove("is-buffering");
+      card.playBtn.removeAttribute("aria-busy");
+      setIcon(card.playBtn, "replay");
+      card.playBtn.disabled = false;
+      card.playBtn.setAttribute("aria-label", "Replay");
+      card.playBtn.removeAttribute("title");
+      return;
+    }
     setIcon(card.playBtn, isPlaying ? "pause" : "play_arrow");
     card.playBtn.classList.toggle("is-buffering", buffering);
     if (buffering) {

@@ -46,6 +46,7 @@ export interface FrameState {
   lastPlayedAt: number; // epoch ms, for ordering
   playBlocked?: boolean; // true when Firefox denies script initiated playback
   buffering?: boolean; // true while the active media element waits for data
+  ended?: boolean; // true when the media has played to the end
 }
 
 export interface Command {

@@ -245,3 +245,54 @@ test('pin follows navigation and restores after a restart without storing the ne
   const restarted = await start([{ id: 90, audible: true, url: newURL }], local);
   assert.equal(restarted.messages.at(-1).sessions[0].pinned, true);
 });
+
+const pageState = (overrides = {}) => ({
+  source: 'element', metadata: { title: 'Clip', artist: '', album: '', artwork: [] },
+  playbackState: 'paused', position: null, actions: ['play', 'pause'], isLive: false,
+  seekable: false, lastPlayedAt: Date.now(), ...overrides
+});
+
+test('a tab that has never made sound gets no card, until it does', async () => {
+  const tab = { id: 21, audible: false, title: 'Chat', url: 'https://chat.example.com/' };
+  const { browser, messages } = await start([tab]);
+  await report(browser, { type: 'frame-state', state: pageState({ source: 'webaudio' }) }, { tab, frameId: 0 });
+  assert.equal(messages.at(-1).sessions.length, 0, 'idle Web Audio must not show a card');
+  await report(browser, { type: 'frame-state', state: pageState() }, { tab, frameId: 0 });
+  assert.equal(messages.at(-1).sessions.length, 0, 'a silent paused element must not show a card');
+
+  // Real playback starts immediately, before Firefox flags the tab audible.
+  await report(browser, { type: 'frame-state', state: pageState({ playbackState: 'playing' }) }, { tab, frameId: 0 });
+  assert.equal(messages.at(-1).sessions.length, 1);
+
+  // Once it has been heard, pausing keeps the card.
+  await browser.tabs.onUpdated.listeners[0](21, { audible: true }, { ...tab, audible: true });
+  await browser.tabs.onUpdated.listeners[0](21, { audible: false }, { ...tab, audible: false });
+  await report(browser, { type: 'frame-state', state: pageState() }, { tab, frameId: 0 });
+  assert.equal(messages.at(-1).sessions.length, 1);
+
+  // A fresh document starts unheard again.
+  await browser.tabs.onUpdated.listeners[0](21, { status: 'loading' }, { ...tab, audible: false });
+  await report(browser, { type: 'frame-state', state: pageState() }, { tab, frameId: 0 });
+  assert.equal(messages.at(-1).sessions.length, 0);
+});
+
+test('frames that no longer exist are dropped instead of showing an old track', async () => {
+  const tab = { id: 31, audible: true, title: 'Player', url: 'https://music.example.com/' };
+  const { browser, port, messages } = await start([tab]);
+  await report(browser, {
+    type: 'frame-state',
+    state: pageState({ source: 'mediasession', playbackState: 'playing', metadata: { title: 'Old song', artist: '', album: '', artwork: [] } })
+  }, { tab, frameId: 5 });
+  await report(browser, {
+    type: 'frame-state',
+    state: pageState({ source: 'mediasession', metadata: { title: 'New song', artist: '', album: '', artwork: [] } })
+  }, { tab, frameId: 0 });
+  assert.equal(messages.at(-1).sessions[0].state.metadata.title, 'Old song');
+  browser.tabs.sendMessage = async (tabId, message, options) => {
+    if (options?.frameId === 5) throw new Error('Could not establish connection. Receiving end does not exist.');
+  };
+  await port.onMessage.listeners[0]({ type: 'request-sessions' });
+  const sessions = messages.at(-1).sessions;
+  assert.equal(sessions.length, 1);
+  assert.equal(sessions[0].state.metadata.title, 'New song');
+});

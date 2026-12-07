@@ -175,6 +175,18 @@ function isSessionPlaying(session: Session): boolean {
   return session.audible;
 }
 
+function isSessionEnded(session: Session): boolean {
+  if (session.degraded) return false;
+  if (session.state?.ended === true) return true;
+  const pos = session.state?.position;
+  if (!pos || session.state?.isLive) return false;
+  if (session.state?.playbackState !== "paused") return false;
+  if (!pos.duration || pos.duration <= 0 || !isFinite(pos.duration)) return false;
+  // Fallback when the page has not (yet) reported the explicit ended flag:
+  // a paused track sitting at its duration is treated as ended.
+  return pos.position >= pos.duration - 0.5;
+}
+
 function sendFocus(tabId: number) {
   if (port) {
     port.postMessage({
@@ -633,7 +645,7 @@ function createCardDom(session: Session): CardDom {
   textColEl.appendChild(titleEl);
   textColEl.appendChild(artistEl);
 
-  // Play / Pause / Mute button
+  // Play / Pause / Replay / Mute button
   const playBtn = document.createElement("button");
   playBtn.className = "play-btn";
   playBtn.setAttribute("type", "button");
@@ -644,6 +656,35 @@ function createCardDom(session: Session): CardDom {
     const current = cardDom.session;
     if (current.degraded) {
       sendMute(current.tabId, !current.muted);
+    } else if (isSessionEnded(current) &&
+        (!cardDom.pendingPlayback || cardDom.pendingPlayback.state !== "playing")) {
+      // YouTube-style replay: restart an ended video from the beginning.
+      // Seek first so pages whose play() is a no-op at the end still restart,
+      // then play. The page-hook also seeks on play for ended media. The
+      // pending seek holds the slider at 0:00 until the page reports it;
+      // otherwise the progress loop would snap it back to the end.
+      const dur = current.state?.position?.duration || 0;
+      if (dur > 0 && isFinite(dur)) {
+        commitSeekPosition(cardDom, 0, dur);
+      } else {
+        sendCommand(current.tabId, current.frameId, {
+          action: "seekto",
+          seekTime: 0
+        });
+      }
+      sendCommand(current.tabId, current.frameId, {
+        action: "play"
+      });
+      const isSpotify = current.hostname === "open.spotify.com";
+      const pending: NonNullable<CardDom["pendingPlayback"]> = {
+        state: "playing",
+        expiresAt: Date.now() + (isSpotify ? 2500 : 900),
+        confirmedAt: null,
+        settleMs: isSpotify ? 500 : 0
+      };
+      cardDom.pendingPlayback = pending;
+      updatePlayButton(cardDom);
+      window.setTimeout(() => reconcilePendingPlayback(cardDom, pending), 100);
     } else {
       // Follow the state shown by the button so a quick Pause then Play sends
       // both commands, even before the page reports the pause transition.
@@ -738,6 +779,9 @@ function createCardDom(session: Session): CardDom {
 
   sliderContainer.addEventListener("pointerdown", (e) => {
     e.stopPropagation();
+    // Without a known length a click cannot map to a time; it would seek to 0.
+    const dur = cardDom.session.state?.position?.duration || 0;
+    if (!(dur > 0) || !isFinite(dur)) return;
     sliderContainer.setPointerCapture(e.pointerId);
     cardDom.isDragging = true;
     updateSliderFromPointer(e);
@@ -756,6 +800,7 @@ function createCardDom(session: Session): CardDom {
       e.preventDefault();
       cardDom.isDragging = false;
       const dur = cardDom.session.state?.position?.duration || 0;
+      if (!(dur > 0) || !isFinite(dur)) return;
       const targetTime = cardDom.dragPct * dur;
       commitSeekPosition(cardDom, targetTime, dur);
     }
@@ -779,7 +824,7 @@ function createCardDom(session: Session): CardDom {
   // Keyboard navigation on slider
   sliderContainer.addEventListener("keydown", (e) => {
     const pos = cardDom.session.state?.position;
-    if (!pos || !pos.duration || pos.duration <= 0) return;
+    if (!pos || !(pos.duration > 0) || !isFinite(pos.duration)) return;
     const dur = pos.duration;
     let current = cardDom.lastInterpolatedPos;
     let step = 0;
@@ -1113,7 +1158,7 @@ function updateVolumeUI(card: CardDom) {
     return;
   }
   if (card.pendingVolume) {
-    if (Math.abs(vol.level - card.pendingVolume.level) <= 0.02) {
+    if (Math.abs(effectiveVolume(vol) - card.pendingVolume.level) <= 0.06) {
       card.pendingVolume = null;
     } else {
       paintVolumeSlider(card.volumeSlider, card.volumeLabel, card.pendingVolume.level * 100);
@@ -1122,7 +1167,12 @@ function updateVolumeUI(card: CardDom) {
   }
   // Do not make the thumb jump backward while the user has focus on the slider;
   // the pending/drag guards above already cover the active interaction.
-  paintVolumeSlider(card.volumeSlider, card.volumeLabel, Math.min(1, Math.max(0, vol.level)) * 100);
+  paintVolumeSlider(card.volumeSlider, card.volumeLabel, effectiveVolume(vol) * 100);
+}
+
+// A player muted in its own UI shows 0, the same as the site's slider.
+function effectiveVolume(vol: { level: number; mediaMuted: boolean }): number {
+  return vol.mediaMuted ? 0 : Math.min(1, Math.max(0, vol.level));
 }
 
 function setChaptersOpen(card: CardDom, open: boolean) {
@@ -1350,6 +1400,19 @@ function updatePlayButton(card: CardDom) {
   const isPlaying = card.pendingPlayback
     ? card.pendingPlayback.state === "playing"
     : isSessionPlaying(session);
+  // An ended video shows YouTube-style replay instead of play. While the
+  // replay request is in flight (pending playing) show pause like a normal
+  // play press so a quick second click still pauses.
+  const isEnded = !isPlaying && isSessionEnded(session);
+  if (isEnded) {
+    card.playBtn.classList.remove("is-buffering");
+    card.playBtn.removeAttribute("aria-busy");
+    setIcon(card.playBtn, "replay");
+    card.playBtn.disabled = false;
+    card.playBtn.setAttribute("aria-label", "Replay");
+    card.playBtn.removeAttribute("title");
+    return;
+  }
   setIcon(card.playBtn, isPlaying ? "pause" : "play_arrow");
   card.playBtn.classList.toggle("is-buffering", buffering);
   if (buffering) {
