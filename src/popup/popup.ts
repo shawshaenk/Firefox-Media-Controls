@@ -34,6 +34,8 @@ interface CardDom {
   nextBtn: HTMLButtonElement;
   dragHandle: HTMLElement;
   pinBtn: HTMLButtonElement;
+  loopBtn: HTMLButtonElement;
+  pendingLoop: { enabled: boolean; expiresAt: number } | null;
   chapterBtn: HTMLButtonElement;
   chapterSection: HTMLElement;
   chapterList: HTMLElement;
@@ -582,6 +584,25 @@ function createCardDom(session: Session): CardDom {
     }
   });
 
+  // Repeat the current track. Shown only for media the page can loop.
+  const loopBtn = document.createElement("button");
+  loopBtn.className = "card-loop-btn";
+  loopBtn.type = "button";
+  loopBtn.hidden = true;
+  setIcon(loopBtn, "repeat");
+  loopBtn.addEventListener("click", (e) => {
+    e.stopPropagation();
+    const current = cardDom.session;
+    if (current.degraded || !current.state?.actions.includes("setloop")) return;
+    const enabled = !isLoopOn(cardDom);
+    // Site repeat buttons take a few presses to reach repeat-one; show the
+    // requested state until the page confirms it.
+    cardDom.pendingLoop = { enabled, expiresAt: Date.now() + 2500 };
+    updateLoopButton(cardDom);
+    sendCommand(current.tabId, current.frameId, { action: "setloop", loop: enabled });
+    window.setTimeout(() => updateLoopButton(cardDom), 2600);
+  });
+
   const pinBtn = document.createElement("button");
   pinBtn.className = "card-pin-btn";
   pinBtn.type = "button";
@@ -1038,7 +1059,7 @@ function createCardDom(session: Session): CardDom {
 
   const cardToolbar = document.createElement("div");
   cardToolbar.className = "card-toolbar";
-  cardToolbar.append(chapterBtn, volumeBtn, pinBtn, dragHandle);
+  cardToolbar.append(chapterBtn, loopBtn, volumeBtn, pinBtn, dragHandle);
   cardEl.appendChild(cardToolbar);
   cardEl.appendChild(topRowEl);
   cardEl.appendChild(bottomRowEl);
@@ -1068,6 +1089,8 @@ function createCardDom(session: Session): CardDom {
     nextBtn,
     dragHandle,
     pinBtn,
+    loopBtn,
+    pendingLoop: null,
     chapterBtn,
     chapterSection,
     chapterList,
@@ -1381,6 +1404,33 @@ function renderChapters(card: CardDom, videoId: string, chapters: YouTubeChapter
   scrollToActiveChapter(card);
 }
 
+function isLoopOn(card: CardDom): boolean {
+  if (card.pendingLoop && Date.now() >= card.pendingLoop.expiresAt) card.pendingLoop = null;
+  if (card.pendingLoop) {
+    if (card.session.state?.loop === card.pendingLoop.enabled) card.pendingLoop = null;
+    else return card.pendingLoop.enabled;
+  }
+  return card.session.state?.loop === true;
+}
+
+function updateLoopButton(card: CardDom) {
+  const session = card.session;
+  const available = !session.degraded && !session.state?.isLive &&
+    Boolean(session.state?.actions.includes("setloop"));
+  card.loopBtn.hidden = !available;
+  if (!available) {
+    card.pendingLoop = null;
+    return;
+  }
+  const on = isLoopOn(card);
+  setIcon(card.loopBtn, on ? "repeat_one" : "repeat");
+  card.loopBtn.classList.toggle("is-active", on);
+  card.loopBtn.setAttribute("aria-pressed", String(on));
+  const label = on ? "Stop repeating this track" : "Repeat this track";
+  card.loopBtn.setAttribute("aria-label", label);
+  card.loopBtn.title = label;
+}
+
 function updatePlayButton(card: CardDom) {
   const session = card.session;
   if (session.degraded) {
@@ -1549,6 +1599,7 @@ function updateCardDom(card: CardDom, session: Session) {
   card.pinBtn.setAttribute("aria-pressed", String(session.pinned));
   card.pinBtn.setAttribute("aria-label", session.pinned ? "Unpin card" : "Pin card to top");
   card.pinBtn.title = session.pinned ? "Unpin card" : "Pin card to top";
+  updateLoopButton(card);
   card.chapterBtn.hidden = !session.youtubeVideoId || session.degraded;
   // Chapter availability arrives with the session data from the background.
   // While a first-time lookup is still running the result is unknown, so the
@@ -1561,6 +1612,10 @@ function updateCardDom(card: CardDom, session: Session) {
   }
   if (card.chapterBtn.hidden && card.chaptersOpen) setChaptersOpen(card, false);
   updateChaptersButton(card);
+  // The toolbar overlays the source row; keep the hostname clear of it.
+  const toolbarButtons = [card.chapterBtn, card.loopBtn, card.volumeBtn, card.pinBtn, card.dragHandle]
+    .filter((button) => !button.hidden).length;
+  card.cardEl.style.setProperty("--toolbar-width", `${toolbarButtons * 28 - 4}px`);
   // Pre-cache the chapter list from the background so opening the dropdown
   // renders instantly with no loading state.
   syncChaptersFromSession(card);
@@ -1898,10 +1953,12 @@ async function initPopup() {
           "nexttrack",
           "seekbackward",
           "seekforward",
-          "seekto"
+          "seekto",
+          "setloop"
         ],
         isLive: false,
         seekable: true,
+        loop: true,
         volume: { level: 0.7, mediaMuted: false },
         lastPlayedAt: Date.now()
       },
@@ -1933,7 +1990,7 @@ async function initPopup() {
           playbackRate: 0,
           updatedAt: Date.now()
         },
-        actions: ["play", "pause", "previoustrack", "nexttrack", "seekto"],
+        actions: ["play", "pause", "previoustrack", "nexttrack", "seekto", "setloop"],
         isLive: false,
         seekable: true,
         volume: { level: 0.35, mediaMuted: false },

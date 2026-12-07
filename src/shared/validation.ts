@@ -9,6 +9,7 @@ const ALLOWED_ACTIONS = new Set<Action>([
   "seekforward",
   "seekto",
   "setvolume",
+  "setloop",
   "stop"
 ]);
 
@@ -132,6 +133,7 @@ export function sanitizeFrameState(state: any): FrameState | null {
   const playBlocked = state.playBlocked === true;
   const buffering = state.buffering === true;
   const ended = state.ended === true;
+  const loop = state.loop === true;
 
   return {
     source,
@@ -145,7 +147,8 @@ export function sanitizeFrameState(state: any): FrameState | null {
     lastPlayedAt,
     playBlocked,
     buffering,
-    ended
+    ended,
+    loop
   };
 }
 
@@ -165,6 +168,10 @@ export function sanitizeCommand(cmd: any): Command | null {
     sanitized.volume = Math.min(1, Math.max(0, cmd.volume));
   } else if (typeof cmd.volume === "number" && isFinite(cmd.volume)) {
     sanitized.volume = Math.min(1, Math.max(0, cmd.volume));
+  }
+  if (cmd.action === "setloop") {
+    if (typeof cmd.loop !== "boolean") return null;
+    sanitized.loop = cmd.loop;
   }
   return sanitized;
 }

@@ -17,6 +17,8 @@
 
   // src/popup/icons.ts
   var ICON_PATHS = {
+    repeat: "M274-200l34 34q12 12 11.5 28T308-110q-12 12-28.5 12.5T251-109L148-212q-6-6-8.5-13t-2.5-15q0-8 2.5-15t8.5-13l103-103q12-12 28.5-11.5T308-370q11 12 11.5 28T308-314l-34 34h406v-120q0-17 11.5-28.5T720-440q17 0 28.5 11.5T760-400v120q0 33-23.5 56.5T680-200H274Zm412-480H280v120q0 17-11.5 28.5T240-520q-17 0-28.5-11.5T200-560v-120q0-33 23.5-56.5T280-760h406l-34-34q-12-12-11.5-28t11.5-28q12-12 28.5-12.5T709-851l103 103q6 6 8.5 13t2.5 15q0 8-2.5 15t-8.5 13L709-589q-12 12-28.5 11.5T652-590q-11-12-11.5-28t11.5-28l34-34Z",
+    repeat_one: "M274-200l34 34q12 12 11.5 28T308-110q-12 12-28.5 12.5T251-109L148-212q-6-6-8.5-13t-2.5-15q0-8 2.5-15t8.5-13l103-103q12-12 28.5-11.5T308-370q11 12 11.5 28T308-314l-34 34h406v-120q0-17 11.5-28.5T720-440q17 0 28.5 11.5T760-400v120q0 33-23.5 56.5T680-200H274Zm412-480H280v120q0 17-11.5 28.5T240-520q-17 0-28.5-11.5T200-560v-120q0-33 23.5-56.5T280-760h406l-34-34q-12-12-11.5-28t11.5-28q12-12 28.5-12.5T709-851l103 103q6 6 8.5 13t2.5 15q0 8-2.5 15t-8.5 13L709-589q-12 12-28.5 11.5T652-590q-11-12-11.5-28t11.5-28l34-34ZM450-540h-30q-13 0-21.5-8.5T390-570q0-13 8.5-21.5T420-600h50q17 0 28.5 11.5T510-560v170q0 13-8.5 21.5T480-360q-13 0-21.5-8.5T450-390v-150Z",
     expand_more: "M480-383q-7 0-13-2.5t-11-7.5L272-577q-11-11-11-28t11-28q11-11 28-11t28 11l152 152 152-152q11-11 28-11t28 11q11 11 11 28t-11 28L504-393q-5 5-11 7.5t-13 2.5Z",
     push_pin: "M16 9V4h1c.55 0 1-.45 1-1s-.45-1-1-1H7c-.55 0-1 .45-1 1s.45 1 1 1h1v5c0 1.66-1.34 3-3 3v2h6v7l1 1 1-1v-7h6v-2c-1.66 0-3-1.34-3-3Z",
     drag_indicator: "M360-160q-33 0-56.5-23.5T280-240q0-33 23.5-56.5T360-320q33 0 56.5 23.5T440-240q0 33-23.5 56.5T360-160Zm240 0q-33 0-56.5-23.5T520-240q0-33 23.5-56.5T600-320q33 0 56.5 23.5T680-240q0 33-23.5 56.5T600-160ZM360-400q-33 0-56.5-23.5T280-480q0-33 23.5-56.5T360-560q33 0 56.5 23.5T440-480q0 33-23.5 56.5T360-400Zm240 0q-33 0-56.5-23.5T520-480q0-33 23.5-56.5T600-560q33 0 56.5 23.5T680-480q0 33-23.5 56.5T600-400ZM360-640q-33 0-56.5-23.5T280-720q0-33 23.5-56.5T360-800q33 0 56.5 23.5T440-720q0 33-23.5 56.5T360-640Zm240 0q-33 0-56.5-23.5T520-720q0-33 23.5-56.5T600-800q33 0 56.5 23.5T680-720q0 33-23.5 56.5T600-640Z",
@@ -465,6 +467,21 @@
         setChaptersOpen(cardDom, false);
       }
     });
+    const loopBtn = document.createElement("button");
+    loopBtn.className = "card-loop-btn";
+    loopBtn.type = "button";
+    loopBtn.hidden = true;
+    setIcon(loopBtn, "repeat");
+    loopBtn.addEventListener("click", (e) => {
+      e.stopPropagation();
+      const current = cardDom.session;
+      if (current.degraded || !current.state?.actions.includes("setloop")) return;
+      const enabled = !isLoopOn(cardDom);
+      cardDom.pendingLoop = { enabled, expiresAt: Date.now() + 2500 };
+      updateLoopButton(cardDom);
+      sendCommand(current.tabId, current.frameId, { action: "setloop", loop: enabled });
+      window.setTimeout(() => updateLoopButton(cardDom), 2600);
+    });
     const pinBtn = document.createElement("button");
     pinBtn.className = "card-pin-btn";
     pinBtn.type = "button";
@@ -848,7 +865,7 @@
     });
     const cardToolbar = document.createElement("div");
     cardToolbar.className = "card-toolbar";
-    cardToolbar.append(chapterBtn, volumeBtn, pinBtn, dragHandle);
+    cardToolbar.append(chapterBtn, loopBtn, volumeBtn, pinBtn, dragHandle);
     cardEl.appendChild(cardToolbar);
     cardEl.appendChild(topRowEl);
     cardEl.appendChild(bottomRowEl);
@@ -877,6 +894,8 @@
       nextBtn,
       dragHandle,
       pinBtn,
+      loopBtn,
+      pendingLoop: null,
       chapterBtn,
       chapterSection,
       chapterList,
@@ -1139,6 +1158,30 @@
     card.chapterList.replaceChildren(...rows);
     scrollToActiveChapter(card);
   }
+  function isLoopOn(card) {
+    if (card.pendingLoop && Date.now() >= card.pendingLoop.expiresAt) card.pendingLoop = null;
+    if (card.pendingLoop) {
+      if (card.session.state?.loop === card.pendingLoop.enabled) card.pendingLoop = null;
+      else return card.pendingLoop.enabled;
+    }
+    return card.session.state?.loop === true;
+  }
+  function updateLoopButton(card) {
+    const session = card.session;
+    const available = !session.degraded && !session.state?.isLive && Boolean(session.state?.actions.includes("setloop"));
+    card.loopBtn.hidden = !available;
+    if (!available) {
+      card.pendingLoop = null;
+      return;
+    }
+    const on = isLoopOn(card);
+    setIcon(card.loopBtn, on ? "repeat_one" : "repeat");
+    card.loopBtn.classList.toggle("is-active", on);
+    card.loopBtn.setAttribute("aria-pressed", String(on));
+    const label = on ? "Stop repeating this track" : "Repeat this track";
+    card.loopBtn.setAttribute("aria-label", label);
+    card.loopBtn.title = label;
+  }
   function updatePlayButton(card) {
     const session = card.session;
     if (session.degraded) {
@@ -1275,6 +1318,7 @@
     card.pinBtn.setAttribute("aria-pressed", String(session.pinned));
     card.pinBtn.setAttribute("aria-label", session.pinned ? "Unpin card" : "Pin card to top");
     card.pinBtn.title = session.pinned ? "Unpin card" : "Pin card to top";
+    updateLoopButton(card);
     card.chapterBtn.hidden = !session.youtubeVideoId || session.degraded;
     const chapterState = session.chapterState;
     const chapterKnown = !session.degraded && !!session.youtubeVideoId && !!chapterState && chapterState.videoId === session.youtubeVideoId;
@@ -1283,6 +1327,8 @@
     }
     if (card.chapterBtn.hidden && card.chaptersOpen) setChaptersOpen(card, false);
     updateChaptersButton(card);
+    const toolbarButtons = [card.chapterBtn, card.loopBtn, card.volumeBtn, card.pinBtn, card.dragHandle].filter((button) => !button.hidden).length;
+    card.cardEl.style.setProperty("--toolbar-width", `${toolbarButtons * 28 - 4}px`);
     syncChaptersFromSession(card);
     card.volumeSection.id = `volume-${session.tabId}`;
     card.volumeBtn.setAttribute("aria-controls", card.volumeSection.id);
@@ -1554,10 +1600,12 @@
             "nexttrack",
             "seekbackward",
             "seekforward",
-            "seekto"
+            "seekto",
+            "setloop"
           ],
           isLive: false,
           seekable: true,
+          loop: true,
           volume: { level: 0.7, mediaMuted: false },
           lastPlayedAt: Date.now()
         },
@@ -1588,7 +1636,7 @@
             playbackRate: 0,
             updatedAt: Date.now()
           },
-          actions: ["play", "pause", "previoustrack", "nexttrack", "seekto"],
+          actions: ["play", "pause", "previoustrack", "nexttrack", "seekto", "setloop"],
           isLive: false,
           seekable: true,
           volume: { level: 0.35, mediaMuted: false },

@@ -158,6 +158,7 @@ scrollbar {
 
 .card-drag-handle,
 .card-pin-btn,
+.card-loop-btn,
 .card-chapters-btn,
 .card-volume-btn {
   width: 24px;
@@ -198,9 +199,14 @@ scrollbar {
 }
 
 .card-pin-btn,
+.card-loop-btn,
 .card-chapters-btn,
 .card-volume-btn {
   cursor: pointer;
+}
+
+.card-loop-btn[hidden] {
+  display: none;
 }
 
 .card-chapters-btn[hidden] {
@@ -221,6 +227,8 @@ scrollbar {
 
 .card-pin-btn:hover,
 .card-pin-btn:focus-visible,
+.card-loop-btn:hover,
+.card-loop-btn:focus-visible,
 .card-chapters-btn:hover,
 .card-chapters-btn:focus-visible,
 .card-volume-btn:hover,
@@ -229,11 +237,13 @@ scrollbar {
 }
 
 .card-pin-btn.is-pinned,
+.card-loop-btn.is-active,
 .card-volume-btn.is-open {
   color: var(--slider-active);
 }
 
 .card-pin-btn:focus-visible,
+.card-loop-btn:focus-visible,
 .card-chapters-btn:focus-visible,
 .card-volume-btn:focus-visible {
   outline: 2px solid var(--focus-ring);
@@ -242,6 +252,7 @@ scrollbar {
 
 .card-drag-handle svg,
 .card-pin-btn svg,
+.card-loop-btn svg,
 .card-chapters-btn svg,
 .card-volume-btn svg {
   display: block;
@@ -317,7 +328,10 @@ scrollbar {
   align-items: center;
   gap: 6px;
   min-width: 0;
-  padding-right: 36px;
+  /* The toolbar's right edge sits 76px right of the text column's (16px card
+     padding + 52px play button + 20px gap - 12px toolbar inset). Clear the
+     part of it that overlaps, plus a 4px gap. */
+  padding-right: max(36px, calc(var(--toolbar-width, 108px) - 72px));
   height: 16px;
   line-height: 16px;
 }

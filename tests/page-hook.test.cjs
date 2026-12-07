@@ -29,6 +29,7 @@ function loadPage(href, { player = null } = {}) {
   const posted = [];
   const media = [];
   const controls = [];
+  const queries = new Map();
 
   class Element {}
   Element.prototype.attachShadow = function () { return new Listeners(); };
@@ -114,7 +115,7 @@ function loadPage(href, { player = null } = {}) {
     body: {},
     querySelectorAll: (selector) => selector === 'audio, video' ? media.slice()
       : selector === 'input[type="range"], [role="slider"]' ? controls.slice() : [],
-    querySelector: () => null,
+    querySelector: (selector) => queries.get(selector) || null,
     getElementById: (id) => id === 'movie_player' ? player : null
   });
 
@@ -190,7 +191,8 @@ function loadPage(href, { player = null } = {}) {
     const ups = posted.filter((m) => m && m.__mcx === 'up');
     return ups.length ? ups.at(-1).state : null;
   };
-  return { context, add, addSlider, command, play, finish, dispatch, state, advance };
+  const element = (attrs) => new HTMLElement(attrs);
+  return { context, queries, element, add, addSlider, command, play, finish, dispatch, state, advance };
 }
 
 test('muted autoplay on an ordinary page never creates a card', () => {
@@ -325,4 +327,53 @@ test('skip forward moves exactly once when the site has its own skip handler', (
   assert.equal(audio.currentTime, 110);
   page.command({ action: 'seekbackward', offset: 10 });
   assert.equal(audio.currentTime, 100);
+});
+
+test('loop is offered for finite media and toggles the element loop', () => {
+  const page = loadPage('https://podcasts.example.com/episode');
+  const audio = page.add('audio', { duration: 600 });
+  page.play(audio);
+  let current = page.state();
+  assert.ok(current.actions.includes('setloop'));
+  assert.equal(current.loop, false);
+  page.command({ action: 'setloop', loop: true });
+  assert.equal(audio.loop, true);
+  assert.equal(page.state().loop, true);
+  page.command({ action: 'setloop', loop: false });
+  assert.equal(audio.loop, false);
+  assert.equal(page.state().loop, false);
+});
+
+test('live streams get no loop button', () => {
+  const page = loadPage('https://radio.example.com/live');
+  const stream = page.add('audio', { duration: Infinity });
+  page.play(stream);
+  assert.equal(page.state().actions.includes('setloop'), false);
+});
+
+test("Spotify loop presses its repeat button until it reaches repeat-one", () => {
+  const page = loadPage('https://open.spotify.com/');
+  page.context.navigator.mediaSession.metadata = new page.context.MediaMetadata({ title: 'Song', artist: 'Band' });
+  const song = page.add('audio');
+  const modes = ['false', 'true', 'mixed'];
+  const repeat = page.element({ 'aria-checked': 'false' });
+  let presses = 0;
+  repeat.click = () => {
+    presses++;
+    repeat.attrs['aria-checked'] = modes[(modes.indexOf(repeat.attrs['aria-checked']) + 1) % 3];
+  };
+  page.queries.set('button[data-testid="control-button-repeat"]', repeat);
+  page.play(song);
+  assert.equal(page.state().loop, false);
+  page.command({ action: 'setloop', loop: true });
+  page.advance(1000);
+  assert.equal(repeat.attrs['aria-checked'], 'mixed');
+  assert.equal(presses, 2);
+  assert.notEqual(song.loop, true, 'Spotify keeps control of its own queue');
+  assert.equal(page.state().loop, true);
+  page.command({ action: 'setloop', loop: false });
+  page.advance(1000);
+  assert.equal(repeat.attrs['aria-checked'], 'false');
+  assert.equal(presses, 3);
+  assert.equal(page.state().loop, false);
 });

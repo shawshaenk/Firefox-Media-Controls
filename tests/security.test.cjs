@@ -7,7 +7,7 @@ function bundle(entry, format = 'iife') {
 }
 const validation = { exports: {} };
 vm.runInNewContext(bundle('src/shared/validation.ts', 'cjs'), { module: validation, URL, Date });
-const { sanitizeFrameState, safeImageUrl } = validation.exports;
+const { sanitizeFrameState, sanitizeCommand, safeImageUrl } = validation.exports;
 const state = (playbackState = 'playing') => ({
   source: 'element', playbackState, metadata: null, position: null,
   actions: ['play', 'pause'], lastPlayedAt: Date.now(), volume: { level: 0.5, mediaMuted: false }
@@ -109,4 +109,11 @@ test('buffering observer overrides legacy frame reports and recovers without a n
   send({ __mcx: 'buffering-state', buffering: true });
   tick();
   assert.equal(sent.at(-1).state, null, 'observer must not resurrect a removed card');
+});
+
+test('loop commands need an explicit boolean', () => {
+  assert.deepEqual({ ...sanitizeCommand({ action: 'setloop', loop: true }) }, { action: 'setloop', loop: true });
+  assert.equal(sanitizeCommand({ action: 'setloop' }), null);
+  assert.equal(sanitizeCommand({ action: 'setloop', loop: 'yes' }), null);
+  assert.equal(sanitizeFrameState({ ...state(), loop: 'yes' }).loop, false);
 });

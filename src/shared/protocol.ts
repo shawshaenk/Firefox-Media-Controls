@@ -7,6 +7,7 @@ export type Action =
   | "seekforward"
   | "seekto"
   | "setvolume"
+  | "setloop"
   | "stop";
 
 export interface MediaArtwork {
@@ -47,6 +48,7 @@ export interface FrameState {
   playBlocked?: boolean; // true when Firefox denies script initiated playback
   buffering?: boolean; // true while the active media element waits for data
   ended?: boolean; // true when the media has played to the end
+  loop?: boolean; // true while the current track repeats ("setloop" in actions means it can)
 }
 
 export interface Command {
@@ -54,6 +56,7 @@ export interface Command {
   seekTime?: number;
   offset?: number;
   volume?: number; // 0 to 1, for setvolume
+  loop?: boolean; // for setloop
 }
 
 export interface Session {

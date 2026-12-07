@@ -507,6 +507,7 @@ import type {
   }
 
   function postState(state: FrameState | null) {
+    state = withLoopState(state);
     currentFrameState = state;
     const msg: McxUpMessage = {
       __mcx: "up",
@@ -1233,6 +1234,9 @@ import type {
     ...PREV_SELECTORS.slice(0, 8)
   ].join(", ");
 
+  const REPEAT_CONTROL_SELECTOR =
+    'button[data-testid="control-button-repeat"], ytmusic-player-bar, ytmusic-player-bar .repeat';
+
   function isTrackButtonDisabled(button: HTMLElement): boolean {
     try {
       return button.matches(":disabled") ||
@@ -1872,6 +1876,128 @@ import type {
     return setElementVolume(level);
   }
 
+  // ---- Loop -------------------------------------------------------------
+  // The card's loop button repeats the current track. Sites with their own
+  // repeat control are driven through it so their UI and queue logic agree;
+  // otherwise the media element's native loop attribute does the work.
+  type RepeatMode = "off" | "all" | "one";
+  interface RepeatControl { button: HTMLElement; mode: RepeatMode }
+  let loopGeneration = 0;
+
+  function isUsableButton(button: HTMLElement | null): button is HTMLElement {
+    return Boolean(button && button.isConnected && !(button as HTMLButtonElement).disabled &&
+      button.getAttribute("aria-disabled") !== "true");
+  }
+
+  function spotifyRepeatControl(): RepeatControl | null {
+    if (window.location.hostname !== "open.spotify.com" || window.top !== window) return null;
+    const button = document.querySelector<HTMLElement>('button[data-testid="control-button-repeat"]');
+    if (!isUsableButton(button)) return null;
+    const checked = button.getAttribute("aria-checked");
+    const label = (button.getAttribute("aria-label") || "").toLowerCase();
+    let mode: RepeatMode;
+    if (checked === "mixed" || /disable repeat/.test(label)) mode = "one";
+    else if (/repeat one/.test(label) || checked === "true") mode = "all";
+    else mode = "off";
+    return { button, mode };
+  }
+
+  function ytMusicRepeatControl(): RepeatControl | null {
+    if (window.location.hostname !== "music.youtube.com") return null;
+    const bar = document.querySelector("ytmusic-player-bar");
+    const button = bar?.querySelector<HTMLElement>(".repeat, [aria-label*='repeat' i], [title*='repeat' i]") || null;
+    if (!isUsableButton(button)) return null;
+    const attr = (bar?.getAttribute("repeat-mode") || bar?.getAttribute("repeat-mode_") || "").toUpperCase();
+    let mode: RepeatMode;
+    if (attr === "ONE" || attr === "ALL" || attr === "NONE") {
+      mode = attr === "ONE" ? "one" : attr === "ALL" ? "all" : "off";
+    } else {
+      const label = (button.getAttribute("aria-label") || button.getAttribute("title") || "").toLowerCase();
+      mode = /\bone\b/.test(label) ? "one" : /\ball\b/.test(label) ? "all" : "off";
+    }
+    return { button, mode };
+  }
+
+  function siteRepeatControl(): RepeatControl | null {
+    return spotifyRepeatControl() || ytMusicRepeatControl();
+  }
+
+  function loopElement(): HTMLMediaElement | null {
+    const el = activePrimaryElement || getPrimaryElementForVolume();
+    if (!el || isInlinePreviewElement(el)) return null;
+    // Live streams have no end to return to.
+    return isFinite(el.duration) && el.duration > 0 ? el : null;
+  }
+
+  function readLoopState(): boolean | null {
+    const control = siteRepeatControl();
+    if (control) return control.mode === "one";
+    if (isYouTubeHost()) {
+      try {
+        const yt = getYtPlayer();
+        if (yt && typeof yt.getLoopVideo === "function") return Boolean(yt.getLoopVideo());
+      } catch (_) {}
+    }
+    const el = loopElement();
+    return el ? Boolean(el.loop) : null;
+  }
+
+  function withLoopState(state: FrameState | null): FrameState | null {
+    if (!state) return state;
+    const actions = state.actions.filter((action) => action !== "setloop");
+    const loop = state.source === "webaudio" || state.isLive ? null : readLoopState();
+    if (loop === null) return { ...state, actions, loop: false };
+    return { ...state, actions: [...actions, "setloop"], loop };
+  }
+
+  // Repeat buttons cycle off -> all -> one -> off and update asynchronously,
+  // so press, wait for the site to re-render, and check again.
+  function cycleRepeatControl(wantOne: boolean) {
+    const generation = ++loopGeneration;
+    let presses = 0;
+    const step = () => {
+      if (generation !== loopGeneration) return;
+      const control = siteRepeatControl();
+      if (!control) return;
+      const done = wantOne ? control.mode === "one" : control.mode !== "one";
+      if (done || presses >= 3) {
+        scheduleEvaluation();
+        return;
+      }
+      presses++;
+      try { control.button.click(); } catch (_) {}
+      scheduleEvaluation();
+      window.setTimeout(step, 250);
+    };
+    step();
+  }
+
+  function setLoop(enabled: boolean): boolean {
+    if (siteRepeatControl()) {
+      cycleRepeatControl(enabled);
+      return true;
+    }
+    loopGeneration++;
+    let handled = false;
+    if (isYouTubeHost()) {
+      try {
+        const yt = getYtPlayer();
+        if (yt && typeof yt.setLoopVideo === "function") {
+          yt.setLoopVideo(enabled);
+          handled = true;
+        }
+      } catch (_) {}
+    }
+    const el = loopElement();
+    if (el) {
+      try {
+        el.loop = enabled;
+        handled = true;
+      } catch (_) {}
+    }
+    return handled;
+  }
+
   function tryPlayElement(el: HTMLMediaElement): boolean {
     try {
       // Restart ended media from the beginning, like YouTube's replay button.
@@ -2367,6 +2493,14 @@ import type {
       return handled;
     }
 
+    if (cmd.action === "setloop") {
+      const handled = typeof cmd.loop === "boolean" && setLoop(cmd.loop);
+      scheduleEvaluation();
+      setTimeout(scheduleEvaluation, 300);
+      setTimeout(scheduleEvaluation, 900);
+      return handled;
+    }
+
     if (cmd.action === "setvolume") {
       const level = clampVolume01(cmd.volume);
       if (level === null) return false;
@@ -2648,6 +2782,13 @@ import type {
               if (m.target === cachedVolumeControl?.deref()) trackControlsChanged = true;
               continue;
             }
+            if (m.attributeName === "aria-checked" || m.attributeName === "aria-label" ||
+                m.attributeName === "repeat-mode") {
+              if (m.target instanceof Element && m.target.matches(REPEAT_CONTROL_SELECTOR)) {
+                trackControlsChanged = true;
+              }
+              continue;
+            }
             if (m.target instanceof Element && m.target.matches(TRACK_CONTROL_SELECTOR)) {
               trackControlsChanged = true;
             }
@@ -2688,7 +2829,7 @@ import type {
         childList: true,
         subtree: true,
         attributes: true,
-        attributeFilter: ["disabled", "aria-disabled", "data-disabled", "hidden", "class", "style", "aria-valuenow"]
+        attributeFilter: ["disabled", "aria-disabled", "data-disabled", "hidden", "class", "style", "aria-valuenow", "aria-checked", "aria-label", "repeat-mode"]
       });
     } catch (_) {}
   }
